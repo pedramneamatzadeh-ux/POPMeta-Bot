@@ -25,6 +25,15 @@ def index_records(records, chat):
 
 def caption(mid, meta=None):
     m = meta or {}
-    return '\n'.join((f"🎬 نام انیمه: {m.get('name', '')}", f"🎞 فصل: {m.get('season', '')}",
-        '📺 تعداد اپیزود فصل: ', f"🔢 اپیزود فایل: {m.get('episode', '')}",
-        f"🎥 کیفیت: {m.get('quality', '')}", f"🏷 نوع: {m.get('type', '')}", f'🆔 آیدی عددی پیام: {mid}'))
+    raw_type = str(m.get('type') or '').strip()
+    types = {'سینمایی': 'Movie', 'فیلم': 'Movie', 'سریالی': 'Series', 'سریال': 'Series', 'ویژه': 'Special'}
+    anime_type = types.get(raw_type, raw_type)
+    is_movie = anime_type.lower() in ('movie', 'film', 'theatrical')
+    def field(key):
+        value = m.get(key)
+        return str(value).strip() if value is not None and str(value).strip() else '-'
+    season = '-' if is_movie else field('season')
+    # The source API has no authoritative season-wide total.
+    return '\n'.join((f"⛩ Anime Name: {field('name')}", f"🏵 Season: {season}",
+        '✨ Season Episode Count: -', f"🕯 File Episode: {field('episode')}",
+        f"🎥 Quality: {field('quality')}", f"🏷 Type: {anime_type or '-'}", f'🆔 Message ID: {mid}'))

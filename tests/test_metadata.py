@@ -18,6 +18,11 @@ class Tests(unittest.TestCase):
     def test_invalid_list(self):
         m, _ = index_records([self.row(channel_messages_parse_ok=False),self.row(channel_message_ids=[True])],-1001)
         self.assertFalse(m)
+    def test_caption_format_and_movies(self):
+        from bot.metadata import caption
+        self.assertEqual(caption(11, {'name': 'Look Back', 'season': '2', 'episode': '1', 'quality': '480p', 'type': 'سینمایی'}),
+            '⛩ Anime Name: Look Back\n🏵 Season: -\n✨ Season Episode Count: -\n🕯 File Episode: 1\n🎥 Quality: 480p\n🏷 Type: Movie\n🆔 Message ID: 11')
+        self.assertEqual(caption(12), '⛩ Anime Name: -\n🏵 Season: -\n✨ Season Episode Count: -\n🕯 File Episode: -\n🎥 Quality: -\n🏷 Type: -\n🆔 Message ID: 12')
     def test_journal_write_ahead(self):
         j = Journal(':memory:'); j.prepare(1,2,'before',b'e','first'); j.complete(1,2)
         j.prepare(1,2,'first',b'x','second')
