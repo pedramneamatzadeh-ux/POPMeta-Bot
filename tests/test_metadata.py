@@ -31,3 +31,44 @@ class Tests(unittest.TestCase):
         j.delete(1,2); self.assertIsNone(j.get(1,2))
 
 if __name__ == '__main__': unittest.main()
+
+class SeasonCountTests(Tests):
+    def test_counts_ranges_separately_by_quality_and_deduplicates(self):
+        rows = [
+            self.row(quality='480p', channel_message_ids=[10,11], episodes=[1,2], part_num='1'),
+            self.row(quality='480p', channel_message_ids=[12,13], episodes=[3,4], part_num='2'),
+            self.row(quality='480p', channel_message_ids=[14,15], episodes=[2,3]),
+            self.row(quality='720p', channel_message_ids=[20,21,22], episodes=[1,2,3]),
+            self.row(quality='480p', channel_message_ids=[30], episodes=[99], season_num='2'),
+            self.row(quality='480p', channel_message_ids=[40], episodes=[100], channel_chat_id='-1002'),
+            self.row(quality='480p', channel_message_ids=[50], episodes=[101], status='inactive'),
+        ]
+        mapping, conflicts = index_records(rows,-1001)
+        self.assertFalse(conflicts)
+        for mid in (10,11,12,13,14,15):
+            self.assertEqual(mapping[mid]['season_total'], '4')
+            self.assertIn('✨ Season Episode Count: 4', caption(mid,mapping[mid]))
+        self.assertEqual(mapping[20]['season_total'], '3')
+        self.assertEqual(mapping[30]['season_total'], '1')
+
+    def test_unparseable_range_makes_count_unknown_only_for_its_group(self):
+        rows=[self.row(), self.row(channel_message_ids=[12], episodes=None, episodes_parse_ok=False),
+              self.row(channel_message_ids=[20], episodes=[1], quality='480p')]
+        mapping, _ = index_records(rows,-1001)
+        self.assertEqual(mapping[10]['season_total'], '')
+        self.assertEqual(mapping[20]['season_total'], '1')
+        self.assertIn('✨ Season Episode Count: -', caption(10,mapping[10]))
+
+    def test_count_is_number_of_distinct_episodes_not_largest_episode(self):
+        mapping, _ = index_records([self.row(episodes=[3,10])],-1001)
+        self.assertEqual(mapping[10]['season_total'], '2')
+
+    def test_movie_never_shows_count_even_if_present(self):
+        mapping, _ = index_records([self.row(anime_type='سینمایی')],-1001)
+        self.assertIn('✨ Season Episode Count: -', caption(10,mapping[10]))
+
+    def test_early_missing_episode_data_and_record_missing_identifiers(self):
+        rows=[self.row(episodes=[]), self.row(quality='',channel_message_ids=[12],episodes=[3])]
+        mapping, _ = index_records(rows,-1001)
+        self.assertEqual(mapping[10]['season_total'], '')
+        self.assertEqual(mapping[12]['season_total'], '')
