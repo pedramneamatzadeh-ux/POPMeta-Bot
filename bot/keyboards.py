@@ -9,7 +9,10 @@ HELP = 'ℹ️ راهنما'
 
 def ib(text, style=None, **kwargs):
     if style is None:
-        style = 'danger' if any(word in text for word in ('بازگشت', 'انصراف', 'توقف', 'بازگردانی', 'منوی اصلی', 'پنل اصلی')) else 'success'
+        if 'توقف' in text or 'بازگردانی' in text:
+            style = 'primary'
+        else:
+            style = 'danger' if any(word in text for word in ('بازگشت', 'انصراف', 'منوی اصلی', 'پنل اصلی')) else 'success'
     return InlineKeyboardButton(text, style=style, **kwargs)
 
 

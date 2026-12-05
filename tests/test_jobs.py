@@ -154,3 +154,74 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         jobs.pause(-1)
         self.assertFalse(await asyncio.wait_for(waiter, timeout=2))
+    async def test_discovery_reads_range_records_files_without_editing(self):
+        from telethon.tl.types import MessageMediaDocument
+        j=Journal(':memory:'); service,jobs=self.make(j,0)
+        async def fetch(chat,ids):
+            return [SimpleNamespace(id=i, media=MessageMediaDocument()) if i in (1,3) else None for i in ids]
+        service.client.get_messages.side_effect=fetch
+        job=await jobs.create(-1,'discover',discovery_end=4)
+        await self.wait(jobs,job)
+        self.assertEqual(j.observed(-1), [1,3])
+        self.assertEqual(j.discovery_progress(job), (5,4,2))
+        self.assertEqual(j.job(job)[3], 'completed')
+        service.edit.assert_not_awaited()
+        self.assertFalse(j.enabled(-1))
+    async def test_switch_preserves_old_job_and_resume(self):
+        j=Journal(':memory:'); service,jobs=self.make(j, 3)
+        gate=asyncio.Event()
+        async def slow(*a,**kw): await gate.wait(); return 'edited'
+        service.edit.side_effect=slow
+        first=await jobs.create(-1,'scan'); await asyncio.sleep(0)
+        switch=asyncio.create_task(jobs.suspend_for_switch(-1))
+        await asyncio.sleep(0); gate.set(); await switch
+        self.assertEqual(j.job(first)[3],'suspended')
+        self.assertGreater(j.job_summary(first)['pending'],0)
+        other=await jobs.create(-2,'scan'); await self.wait(jobs,other)
+        await jobs.resume_suspended(-1,first); await self.wait(jobs,first)
+        self.assertEqual(j.job(first)[3],'completed')
+    async def test_global_exclusivity(self):
+        j=Journal(':memory:'); service,jobs=self.make(j, 3)
+        gate=asyncio.Event()
+        async def slow(*a,**kw): await gate.wait(); return 'edited'
+        service.edit.side_effect=slow
+        job=await jobs.create(-1,'scan'); await asyncio.sleep(0)
+        with self.assertRaises(ValueError): await jobs.create(-2,'restore')
+        jobs.pause(-1); gate.set(); await self.wait(jobs,job)
+    async def test_discovery_pause_during_read_commits_cursor(self):
+        from telethon.tl.types import MessageMediaDocument
+        j=Journal(':memory:'); service,jobs=self.make(j,0)
+        gate=asyncio.Event()
+        async def fetch(chat,ids):
+            await gate.wait()
+            return [SimpleNamespace(id=i, media=MessageMediaDocument()) if i==1 else None for i in ids]
+        service.client.get_messages.side_effect=fetch
+        job=await jobs.create(-1,'discover',discovery_end=100)
+        await asyncio.sleep(0); jobs.pause(-1); gate.set()
+        await self.wait(jobs,job)
+        self.assertEqual(j.job(job)[3],'paused')
+        self.assertEqual(j.discovery_progress(job), (51,100,1))
+        self.assertEqual(j.observed(-1),[1])
+    async def test_discovery_interruption_and_resume_cursor(self):
+        from telethon.tl.types import MessageMediaDocument
+        j=Journal(':memory:'); service,jobs=self.make(j,0)
+        gate=asyncio.Event()
+        async def fetch(chat,ids):
+            await gate.wait()
+            return [SimpleNamespace(id=i,media=MessageMediaDocument()) if i in (1,55) else None for i in ids]
+        service.client.get_messages.side_effect=fetch
+        job=await jobs.create(-1,'discover',discovery_end=60)
+        await asyncio.sleep(0); jobs.pause(-1); gate.set(); await self.wait(jobs,job)
+        self.assertEqual(j.discovery_progress(job)[0],51)
+        await jobs.resume(-1); await self.wait(jobs,job)
+        self.assertEqual(j.discovery_progress(job),(61,60,2))
+        self.assertEqual(j.observed(-1),[1,55])
+        self.assertFalse(j.enabled(-1))
+    async def test_discovery_misaligned_response_does_not_advance_cursor(self):
+        from telethon.tl.types import MessageMediaDocument
+        j=Journal(':memory:'); service,jobs=self.make(j,0)
+        service.client.get_messages.side_effect=lambda chat,ids: [SimpleNamespace(id=99,media=MessageMediaDocument())]+[None]*(len(ids)-1)
+        job=await jobs.create(-1,'discover',discovery_end=3); await self.wait(jobs,job)
+        self.assertEqual(j.job(job)[3], 'paused')
+        self.assertEqual(j.discovery_progress(job), (1,3,0))
+        self.assertEqual(j.observed(-1), [])

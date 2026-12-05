@@ -154,7 +154,7 @@ class Service:
         while True:
             await asyncio.sleep(self.cfg.interval)
             for (chat,) in self.journal.db.execute('SELECT chat FROM enabled').fetchall():
-                if self.journal.active_job(chat) or chat in jobs.preparing:
+                if self.journal.global_active_job() or self.journal.db.execute("SELECT 1 FROM jobs WHERE status='suspended' LIMIT 1").fetchone() or jobs.preparing:
                     continue
                 try:
                     await jobs.create(chat, 'scan')
