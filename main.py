@@ -1,10 +1,11 @@
 import asyncio
 import logging
 import pickle
+import re
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
-from telethon import TelegramClient, events, utils
+from telethon import TelegramClient, events
 from telethon.tl.types import MessageMediaDocument
 
 from bot.config import Config
@@ -12,8 +13,29 @@ from bot.journal import Journal
 from bot.metadata import caption, index_records
 from bot.uploader import UploaderAPI
 
-logging.basicConfig(level=logging.INFO)
+class SafeFormatter(logging.Formatter):
+    """Never print Telegram bot credentials, including inside tracebacks."""
+    def format(self, record):
+        text = super().format(record)
+        return re.sub(r'(?i)(/bot)\d+:[A-Za-z0-9_-]+', r'\1[REDACTED]', text)
+
+
+def configure_logging():
+    handler = logging.StreamHandler()
+    handler.setFormatter(SafeFormatter('%(levelname)s:%(name)s:%(message)s'))
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    # HTTPX INFO logs include the full Bot API URL, which contains the token.
+    logging.getLogger('httpx').setLevel(logging.WARNING)
+    logging.getLogger('httpcore').setLevel(logging.WARNING)
+
+configure_logging()
 log = logging.getLogger(__name__)
+
+class ChannelNotResolved(Exception):
+    pass
 
 class Service:
     def __init__(self, cfg, client=None, api=None, journal=None):
@@ -24,6 +46,12 @@ class Service:
         self.locks = {}
     def lock(self, chat):
         return self.locks.setdefault(chat, asyncio.Lock())
+
+    async def resolve_channel(self, chat):
+        try:
+            return await self.client.get_input_entity(chat)
+        except ValueError as exc:
+            raise ChannelNotResolved('Channel is not known to the bot MTProto session') from exc
 
     async def edit(self, chat, message, meta):
         if not isinstance(message.media, MessageMediaDocument): return 'skipped'
@@ -52,6 +80,8 @@ class Service:
             # Never mutate based on an incomplete, unauthenticated or invalid API response.
             records = await self.api.uploads(chat)
             metadata, conflicts = index_records(records, chat)
+            # Resolve before enabling, so a failed initial scan cannot start background edits.
+            await self.resolve_channel(chat)
             if enable: self.journal.set_enabled(chat, True)
             # Only known message IDs can be read by bot MTProto; historical unknowns cannot be discovered.
             ids = sorted(set(metadata) | set(self.journal.observed(chat)))
@@ -105,6 +135,9 @@ class Service:
                 try:
                     result = await self.scan(chat)
                     log.info('Sync %s: %s', chat, result)
+                except ChannelNotResolved:
+                    self.journal.set_enabled(chat, False)
+                    log.warning('Channel %s is not known to the bot session; sync disabled', chat)
                 except Exception:
                     log.exception('Sync failed for %s', chat)
 
@@ -159,6 +192,8 @@ async def main():
             try:
                 result = await (service.scan(chat, enable=True) if action == 'scan' else service.restore(chat))
                 await q.message.reply_text(f'نتیجه: {result}\n/start')
+            except ChannelNotResolved:
+                await q.message.reply_text('کانال هنوز در نشست ربات شناخته نشده است. ربات را با دسترسی ویرایش به کانال اضافه کنید، در حالی که برنامه روشن است یک پیام جدید در کانال بفرستید و دوباره تلاش کنید. اگر حل نشد، ربات را از کانال حذف و هنگام روشن بودن برنامه دوباره مدیر کنید. همگام‌سازی را در /start بررسی کنید.')
             except Exception:
                 log.exception('Operation failed')
                 await q.message.reply_text('عملیات کامل نشد؛ گزارش سرور را بررسی کنید. وضعیت همگام‌سازی را در /start بررسی کنید.')
