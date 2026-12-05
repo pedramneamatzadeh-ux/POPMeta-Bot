@@ -4,14 +4,20 @@ import pickle
 import re
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest, Forbidden, NetworkError
+import httpx
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 from telethon import TelegramClient, events
 from telethon.tl.types import MessageMediaDocument
+from telethon.errors import (ChatAdminRequiredError, MessageAuthorRequiredError,
+                             MessageEditTimeExpiredError, FloodWaitError,
+                             ChannelPrivateError, ChannelInvalidError)
 
 from bot.config import Config
 from bot.journal import Journal
 from bot.metadata import caption, index_records
 from bot.uploader import UploaderAPI
+from bot.panel import check_channel, result_text
 
 class SafeFormatter(logging.Formatter):
     """Never print Telegram bot credentials, including inside tracebacks."""
@@ -71,6 +77,15 @@ class Service:
             self.journal.complete(chat, message.id)
             await asyncio.sleep(self.cfg.delay)
             return 'edited'
+        except ChatAdminRequiredError:
+            return 'permission'
+        except MessageAuthorRequiredError:
+            return 'not_authorized'
+        except MessageEditTimeExpiredError:
+            return 'expired'
+        except FloodWaitError as err:
+            log.warning('Telegram rate limit: wait %s seconds', err.seconds)
+            return 'rate_limited'
         except Exception:
             log.exception('Edit failed %s/%s', chat, message.id)
             return 'error'
@@ -94,10 +109,15 @@ class Service:
                     if msg is None:
                         counts['error'] += 1; continue
                     # Do not blank an already enriched caption when a record is removed/inactive.
-                    if mid not in metadata and self.journal.get(chat, mid):
-                        counts['skipped'] += 1; continue
+                    entry = self.journal.get(chat, mid)
+                    if mid not in metadata and entry:
+                        # Preserve enriched captions on deletion, but retry a failed
+                        # placeholder edit (the journal records its pending target).
+                        placeholder = caption(mid)
+                        if placeholder not in (entry[2], entry[3]):
+                            counts['skipped'] += 1; continue
                     result = await self.edit(chat, msg, metadata.get(mid))
-                    counts[result] += 1
+                    counts[result] = counts.get(result, 0) + 1
             return counts
 
     async def observe(self, event):
@@ -105,7 +125,14 @@ class Service:
         if chat is None or not isinstance(event.message.media, MessageMediaDocument): return
         # Locking makes enable/restore and event registration atomic.
         async with self.lock(chat):
-            if self.journal.enabled(chat): self.journal.observe(chat, event.message.id)
+            if self.journal.enabled(chat):
+                self.journal.observe(chat, event.message.id)
+                # New files get a placeholder immediately, independent of API availability.
+                # A later full sync will enrich it if uploader metadata appears.
+                if not self.journal.get(chat, event.message.id):
+                    result = await self.edit(chat, event.message, None)
+                    if result not in ('edited', 'skipped'):
+                        log.warning('Could not add placeholder to new file %s/%s; sync will retry', chat, event.message.id)
 
     async def restore(self, chat):
         async with self.lock(chat):
@@ -152,53 +179,120 @@ async def main():
     def authorized(update):
         return bool(update.effective_user and update.effective_user.id == cfg.owner and update.effective_chat and update.effective_chat.type == 'private')
 
+    async def home(message, edit=False):
+        text = ('👑 پنل مدیریت POPMeta\n\n'
+                'از اینجا دیتابیس‌ها، همگام‌سازی و بازگردانی را مدیریت کنید.\n'
+                'برای مشاهده وضعیت دسترسی، وارد صفحه دیتابیس شوید.')
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton('🗄 مدیریت دیتابیس‌ها', callback_data='list:0')],
+            [InlineKeyboardButton('📡 وضعیت اتصال آپلودر', callback_data='api:0')],
+            [InlineKeyboardButton('ℹ️ راهنما', callback_data='help:0')],
+        ])
+        if edit: await message.edit_text(text, reply_markup=keyboard)
+        else: await message.reply_text(text, reply_markup=keyboard)
+
     async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if not authorized(update): return
-        try:
-            channels = await service.api.channels()
-            # Refresh server-side authorization list. Never trust a callback's chat ID alone.
-            context.user_data['channels'] = {int(c['chat_id']): str(c.get('name') or 'دیتابیس') for c in channels if c.get('chat_id')}
-            buttons = [[InlineKeyboardButton(f'{name} ({chat})', callback_data=f'db:{chat}')] for chat, name in context.user_data['channels'].items()]
-            await update.effective_message.reply_text('دیتابیس را انتخاب کنید:' if buttons else 'کانالی در API ثبت نشده است.', reply_markup=InlineKeyboardMarkup(buttons))
-        except Exception:
-            log.exception('Could not read channels')
-            await update.effective_message.reply_text('دریافت کانال‌ها از API ناموفق بود؛ تنظیمات و گزارش سرور را بررسی کنید.')
+        if authorized(update): await home(update.effective_message)
 
     async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         q = update.callback_query
         if not authorized(update): await q.answer('دسترسی ندارید', show_alert=True); return
         try:
             action, raw = q.data.split(':', 1)
-            chat = int(raw)
-            name = context.user_data.get('channels', {})[chat]
-        except (ValueError, AttributeError, KeyError):
-            await q.answer('درخواست منقضی یا نامعتبر؛ /start', show_alert=True); return
+            number = int(raw)
+        except (ValueError, AttributeError):
+            await q.answer('درخواست نامعتبر', show_alert=True); return
         await q.answer()
+        back_home = InlineKeyboardMarkup([[InlineKeyboardButton('🏠 پنل اصلی', callback_data='home:0')]])
+        if action == 'home':
+            await home(q.message, edit=True); return
+        if action == 'help':
+            await q.edit_message_text('فایل‌های جدید کانال فعال فوراً کپشن اولیه می‌گیرند؛ مشخصات بعداً از آپلودر تکمیل می‌شود. فایل‌های قدیمی بدون آیدی ثبت‌شده قابل کشف نیستند. قبل از عملیات از journal پشتیبان بگیرید.\n\nبازگردانی فقط تغییرات ثبت‌شده این ربات را پوشش می‌دهد.', reply_markup=back_home); return
+        if action in ('list', 'api'):
+            try:
+                channels = await service.api.channels()
+                if action == 'api':
+                    await q.edit_message_text(f'✅ API آپلودر متصل است.\nتعداد دیتابیس‌ها: {len(channels)}', reply_markup=back_home); return
+                context.user_data['channels'] = {int(c['chat_id']): str(c.get('name') or 'دیتابیس') for c in channels if c.get('chat_id')}
+                entries = list(context.user_data['channels'].items())
+                page = max(0, min(number, max(0, (len(entries)-1)//8)))
+                buttons = [[InlineKeyboardButton(f'{"🟢" if service.journal.enabled(chat) else "⚪️"} {name}', callback_data=f'db:{chat}')] for chat, name in entries[page*8:page*8+8]]
+                nav = []
+                if page: nav.append(InlineKeyboardButton('⬅️ قبلی', callback_data=f'list:{page-1}'))
+                if (page+1)*8 < len(entries): nav.append(InlineKeyboardButton('بعدی ➡️', callback_data=f'list:{page+1}'))
+                if nav: buttons.append(nav)
+                buttons.append([InlineKeyboardButton('🔄 بروزرسانی', callback_data=f'list:{page}'), InlineKeyboardButton('🏠 پنل اصلی', callback_data='home:0')])
+                await q.edit_message_text(f'🗄 دیتابیس‌ها | صفحه {page+1}\n🟢 فعال  ⚪️ متوقف' if entries else 'هیچ دیتابیسی در API تعریف نشده است.', reply_markup=InlineKeyboardMarkup(buttons))
+            except httpx.HTTPStatusError as err:
+                reason = 'توکن API نامعتبر یا لغو شده است.' if err.response.status_code == 401 else f'API آپلودر خطای HTTP {err.response.status_code} داد.'
+                await q.edit_message_text(f'❌ {reason}', reply_markup=back_home)
+            except httpx.RequestError:
+                await q.edit_message_text('❌ اتصال به API آپلودر برقرار نشد. اجرای API، آدرس و شبکه را بررسی کنید.', reply_markup=back_home)
+            except Exception:
+                log.exception('Could not read channels')
+                await q.edit_message_text('❌ پاسخ API نامعتبر است؛ گزارش سرور را بررسی کنید.', reply_markup=back_home)
+            return
+        chat = number
+        try:
+            name = context.user_data.get('channels', {})[chat]
+        except KeyError:
+            await q.message.reply_text('فهرست منقضی شده است؛ /start را بزنید.'); return
+        back_db = InlineKeyboardMarkup([[InlineKeyboardButton('⬅️ بازگشت', callback_data=f'db:{chat}')]])
         if action == 'db':
             enabled = service.journal.enabled(chat)
-            await q.edit_message_text(f'{name}\nهمگام‌سازی: {"روشن" if enabled else "خاموش"}\nفایل‌های قدیمی ثبت‌شده در آپلودر و فایل‌های جدید مشاهده‌شده پردازش می‌شوند. قبل از شروع نسخه پشتیبان تهیه کنید.', reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton('🔎 شروع و همگام‌سازی', callback_data=f'askscan:{chat}')],
-                [InlineKeyboardButton('↩️ بازگردانی تغییرات', callback_data=f'askrestore:{chat}')],
-                [InlineKeyboardButton('⏸ توقف همگام‌سازی', callback_data=f'stop:{chat}')]]))
-        elif action in ('askscan', 'askrestore'):
-            text = 'کپشن فایل‌های این کانال واقعاً تغییر می‌کند. تأیید می‌کنید؟' if action == 'askscan' else 'همگام‌سازی متوقف و کپشن‌های ثبت‌شده بازگردانده می‌شوند. تأیید می‌کنید؟'
+            tracked = len(service.journal.entries(chat))
+            observed = len(service.journal.observed(chat))
+            await q.edit_message_text(f'🗄 {name}\n🆔 {chat}\n'
+                f'🔄 همگام‌سازی: {"🟢 روشن" if enabled else "⚪️ خاموش"}\n'
+                f'📝 کپشن‌های ثبت‌شده برای بازگردانی: {tracked}\n📥 فایل‌های جدید دیده‌شده: {observed}', reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton('🔎 بررسی دسترسی کانال', callback_data=f'check:{chat}')],
+                [InlineKeyboardButton('▶️ شروع / همگام‌سازی', callback_data=f'askscan:{chat}')],
+                [InlineKeyboardButton('⏸ توقف', callback_data=f'stop:{chat}'), InlineKeyboardButton('↩️ بازگردانی', callback_data=f'askrestore:{chat}')],
+                [InlineKeyboardButton('⬅️ دیتابیس‌ها', callback_data='list:0'), InlineKeyboardButton('🏠 پنل اصلی', callback_data='home:0')]])); return
+        if action == 'check':
+            problem = await check_channel(context.bot, chat)
+            if not problem:
+                try:
+                    await service.resolve_channel(chat)
+                    problem = '✅ ربات مدیر کانال است و نشست تلگرام کانال را می‌شناسد. توانایی ویرایش هر پیام را باید در کانال آزمایشی تأیید کنید.'
+                except ChannelNotResolved:
+                    problem = '⚠️ دسترسی مدیر تأیید شد، اما نشست MTProto کانال را نمی‌شناسد. یک پیام جدید در کانال بفرستید و دوباره بررسی کنید.'
+                except Exception:
+                    log.exception('Channel session check failed')
+                    problem = '⚠️ بررسی نشست تلگرام ناموفق بود؛ شبکه و گزارش سرور را بررسی کنید.'
+            await q.edit_message_text(problem, reply_markup=back_db); return
+        if action in ('askscan', 'askrestore'):
+            text = '⚠️ کپشن فایل‌های این کانال واقعاً تغییر می‌کند. تأیید می‌کنید؟' if action == 'askscan' else '⚠️ همگام‌سازی متوقف و کپشن‌های ثبت‌شده بازگردانده می‌شوند. تأیید می‌کنید؟'
             dest = 'scan' if action == 'askscan' else 'restore'
-            await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('✅ تأیید', callback_data=f'{dest}:{chat}'), InlineKeyboardButton('❌ انصراف', callback_data=f'db:{chat}')]]))
-        elif action == 'stop':
+            await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('✅ تأیید', callback_data=f'{dest}:{chat}'), InlineKeyboardButton('❌ انصراف', callback_data=f'db:{chat}')]])); return
+        if action == 'stop':
             async with service.lock(chat): service.journal.set_enabled(chat, False)
-            await q.edit_message_text('همگام‌سازی متوقف شد. /start')
-        elif action in ('scan', 'restore'):
-            await q.edit_message_text('عملیات شروع شد؛ منتظر بمانید.')
+            await q.edit_message_text('⏸ همگام‌سازی متوقف شد.', reply_markup=back_db); return
+        if action in ('scan', 'restore'):
+            if action == 'scan':
+                problem = await check_channel(context.bot, chat)
+                if problem:
+                    await q.edit_message_text(problem, reply_markup=back_db); return
+            await q.edit_message_text('⏳ عملیات شروع شد؛ منتظر بمانید.')
             try:
                 result = await (service.scan(chat, enable=True) if action == 'scan' else service.restore(chat))
-                await q.message.reply_text(f'نتیجه: {result}\n/start')
+                await q.message.reply_text('📋 نتیجه عملیات:\n' + result_text(result), reply_markup=back_db)
             except ChannelNotResolved:
-                await q.message.reply_text('کانال هنوز در نشست ربات شناخته نشده است. ربات را با دسترسی ویرایش به کانال اضافه کنید، در حالی که برنامه روشن است یک پیام جدید در کانال بفرستید و دوباره تلاش کنید. اگر حل نشد، ربات را از کانال حذف و هنگام روشن بودن برنامه دوباره مدیر کنید. همگام‌سازی را در /start بررسی کنید.')
+                await q.message.reply_text('⚠️ نشست ربات هنوز کانال را نمی‌شناسد. از صفحه دیتابیس «بررسی دسترسی کانال» را بزنید و در زمان روشن بودن برنامه یک پیام در کانال بفرستید.', reply_markup=back_db)
+            except (ChannelPrivateError, ChannelInvalidError):
+                await q.message.reply_text('❌ نشست ربات به این کانال دسترسی ندارد یا کانال نامعتبر است؛ عضویت و مدیر بودن ربات را بررسی کنید.', reply_markup=back_db)
+            except FloodWaitError as err:
+                await q.message.reply_text(f'⏳ تلگرام درخواست‌ها را محدود کرد؛ پس از {err.seconds} ثانیه دوباره تلاش کنید.', reply_markup=back_db)
+            except httpx.HTTPStatusError as err:
+                reason = 'توکن API نامعتبر یا لغو شده است.' if err.response.status_code == 401 else f'API آپلودر خطای HTTP {err.response.status_code} داد.'
+                await q.message.reply_text('❌ ' + reason, reply_markup=back_db)
+            except httpx.RequestError:
+                await q.message.reply_text('❌ ارتباط با API آپلودر برقرار نشد؛ شبکه و اجرای API را بررسی کنید.', reply_markup=back_db)
             except Exception:
                 log.exception('Operation failed')
-                await q.message.reply_text('عملیات کامل نشد؛ گزارش سرور را بررسی کنید. وضعیت همگام‌سازی را در /start بررسی کنید.')
+                await q.message.reply_text('❌ عملیات کامل نشد؛ دسترسی کانال و گزارش سرور را بررسی کنید. وضعیت همگام‌سازی را در پنل ببینید.', reply_markup=back_db)
 
-    app = Application.builder().token(cfg.token).build()
+    app = Application.builder().token(cfg.token).concurrent_updates(16).build()
     app.add_handler(CommandHandler('start', menu))
     app.add_handler(CallbackQueryHandler(callback))
     await app.initialize(); await app.start(); await app.updater.start_polling()
