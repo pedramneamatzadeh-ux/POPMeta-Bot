@@ -30,3 +30,74 @@ class Journal:
         self.db.execute('INSERT OR IGNORE INTO observed VALUES (?,?)', (chat,msg)); self.db.commit()
     def observed(self, chat):
         return [x[0] for x in self.db.execute('SELECT msg FROM observed WHERE chat=? ORDER BY msg', (chat,))]
+
+    def init_jobs(self):
+        self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL,
+                kind TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP, error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS job_items (
+                job INTEGER NOT NULL, msg INTEGER NOT NULL, meta TEXT,
+                state TEXT NOT NULL DEFAULT 'pending', result TEXT,
+                PRIMARY KEY(job, msg), FOREIGN KEY(job) REFERENCES jobs(id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_jobs_chat ON jobs(chat, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_job_items_state ON job_items(job, state, msg);
+        ''')
+        # A process restart never silently resumes a potentially destructive job.
+        self.db.execute("DELETE FROM enabled WHERE chat IN (SELECT chat FROM jobs WHERE status IN ('running','queued','paused'))")
+        self.db.execute("UPDATE jobs SET status='paused',error='interrupted',updated_at=CURRENT_TIMESTAMP WHERE status IN ('running','queued')")
+        self.db.commit()
+
+    def active_job(self, chat):
+        return self.db.execute("SELECT id,kind,status,error FROM jobs WHERE chat=? AND status IN ('queued','running','paused') ORDER BY id DESC LIMIT 1", (chat,)).fetchone()
+
+    def job(self, job_id):
+        return self.db.execute('SELECT id,chat,kind,status,error FROM jobs WHERE id=?', (job_id,)).fetchone()
+
+    def latest_job(self, chat):
+        return self.db.execute('SELECT id,kind,status,error FROM jobs WHERE chat=? ORDER BY id DESC LIMIT 1', (chat,)).fetchone()
+
+    def create_job(self, chat, kind, items):
+        # Insert snapshot and job atomically; partial preparation cannot be executed.
+        with self.db:
+            if self.active_job(chat):
+                raise ValueError('active job exists')
+            cur = self.db.execute("INSERT INTO jobs(chat,kind,status) VALUES (?,?,'queued')", (chat,kind))
+            job_id = cur.lastrowid
+            # Retain a bounded history; never prune active/paused jobs.
+            old = [r[0] for r in self.db.execute(
+                "SELECT id FROM jobs WHERE chat=? AND status IN ('completed','cancelled') ORDER BY id DESC LIMIT -1 OFFSET 4", (chat,))]
+            for previous in old:
+                self.db.execute('DELETE FROM job_items WHERE job=?', (previous,))
+                self.db.execute('DELETE FROM jobs WHERE id=?', (previous,))
+            self.db.executemany('INSERT INTO job_items(job,msg,meta,state,result) VALUES (?,?,?,?,?)',
+                ((job_id, msg, meta, state, result) for msg,meta,state,result in items))
+        return job_id
+
+    def job_status(self, job_id, status, error=None):
+        self.db.execute('UPDATE jobs SET status=?,error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?', (status,error,job_id)); self.db.commit()
+
+    def pending_items(self, job_id, limit=50):
+        return self.db.execute("SELECT msg,meta FROM job_items WHERE job=? AND state='pending' ORDER BY msg LIMIT ?", (job_id,limit)).fetchall()
+
+    def finish_item(self, job_id, msg, result):
+        state = 'done' if result in ('edited','skipped','restored') else 'failed'
+        self.db.execute("UPDATE job_items SET state=?,result=? WHERE job=? AND msg=? AND state='pending'", (state,result,job_id,msg)); self.db.commit()
+
+    def job_summary(self, job_id):
+        rows = self.db.execute('SELECT state, result, COUNT(*) FROM job_items WHERE job=? GROUP BY state,result', (job_id,)).fetchall()
+        total = sum(row[2] for row in rows)
+        pending = sum(row[2] for row in rows if row[0] == 'pending')
+        failed = sum(row[2] for row in rows if row[0] == 'failed')
+        counts = {r: n for _,r,n in rows if r is not None}
+        return {'total':total, 'pending':pending, 'failed':failed, 'counts':counts}
+
+    def job_failures(self, job_id, limit=30):
+        return self.db.execute("SELECT msg,result FROM job_items WHERE job=? AND state='failed' ORDER BY msg LIMIT ?", (job_id,limit)).fetchall()
+
+    def retry_failed(self, job_id):
+        with self.db:
+            self.db.execute("UPDATE job_items SET state='pending',result=NULL WHERE job=? AND state='failed'", (job_id,))
