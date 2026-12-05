@@ -2,6 +2,8 @@
 import asyncio
 import logging
 import pickle
+import time
+import math
 from telethon import TelegramClient
 from telethon.tl.types import MessageMediaDocument
 from telethon.errors import ChatAdminRequiredError, MessageAuthorRequiredError, MessageEditTimeExpiredError, FloodWaitError
@@ -17,10 +19,12 @@ class ChannelNotResolved(Exception):
 class Service:
     def __init__(self, cfg, client=None, api=None, journal=None):
         self.cfg = cfg
-        self.client = client or TelegramClient(cfg.session, cfg.api_id, cfg.api_hash)
+        self.client = client or TelegramClient(cfg.session, cfg.api_id, cfg.api_hash, flood_sleep_threshold=0)
         self.api = api or UploaderAPI(cfg.api_url, cfg.api_token)
         self.journal = journal or Journal()
         self.locks = {}
+        self.rate_lock = asyncio.Lock()
+        self.cooldown_until = 0.0
     def lock(self, chat):
         return self.locks.setdefault(chat, asyncio.Lock())
 
@@ -30,7 +34,27 @@ class Service:
         except ValueError as exc:
             raise ChannelNotResolved('Channel is not known to the bot MTProto session') from exc
 
-    async def edit(self, chat, message, meta):
+    def note_flood(self, seconds):
+        self.cooldown_until = max(self.cooldown_until, time.monotonic() + max(1, seconds))
+
+    def cooldown_remaining(self):
+        return max(0, math.ceil(self.cooldown_until - time.monotonic()))
+
+    async def write_message(self, chat, mid, text, entities):
+        # One global rate budget across scans, new files and restoration.
+        async with self.rate_lock:
+            remaining = self.cooldown_remaining()
+            if remaining:
+                raise FloodWaitError(request=None, capture=remaining)
+            try:
+                return await self.client.edit_message(chat, mid, text, formatting_entities=entities)
+            except FloodWaitError as err:
+                self.note_flood(err.seconds)
+                raise
+            finally:
+                await asyncio.sleep(self.cfg.delay)
+
+    async def edit(self, chat, message, meta, raise_flood=False):
         if not isinstance(message.media, MessageMediaDocument): return 'skipped'
         new = caption(message.id, meta)
         if len(new.encode('utf-16-le')) // 2 > 1024: return 'error'
@@ -44,9 +68,8 @@ class Service:
         if old == new and not message.entities: return 'skipped'
         self.journal.prepare(chat, message.id, old, pickle.dumps(message.entities or []), new)
         try:
-            await self.client.edit_message(chat, message.id, new, formatting_entities=[])
+            await self.write_message(chat, message.id, new, [])
             self.journal.complete(chat, message.id)
-            await asyncio.sleep(self.cfg.delay)
             return 'edited'
         except ChatAdminRequiredError:
             return 'permission'
@@ -55,6 +78,7 @@ class Service:
         except MessageEditTimeExpiredError:
             return 'expired'
         except FloodWaitError as err:
+            if raise_flood: raise
             log.warning('Telegram rate limit: wait %s seconds', err.seconds)
             return 'rate_limited'
         except Exception:
@@ -118,24 +142,24 @@ class Service:
                         self.journal.delete(chat, mid); counts['restored'] += 1; continue
                     if current not in (last, pending) or msg.entities:
                         counts['conflict'] += 1; continue
-                    await self.client.edit_message(chat, mid, original, formatting_entities=original_entities)
+                    await self.write_message(chat, mid, original, original_entities)
                     self.journal.delete(chat, mid)
                     counts['restored'] += 1
-                    await asyncio.sleep(self.cfg.delay)
                 except Exception:
                     log.exception('Restore failed %s/%s', chat, mid); counts['error'] += 1
             return counts
 
-    async def sync_loop(self):
+    async def sync_loop(self, jobs):
+        # Do not start overlapping full rescans; large jobs must be reviewable.
         while True:
             await asyncio.sleep(self.cfg.interval)
             for (chat,) in self.journal.db.execute('SELECT chat FROM enabled').fetchall():
+                if self.journal.active_job(chat) or chat in jobs.preparing:
+                    continue
                 try:
-                    result = await self.scan(chat)
-                    log.info('Sync %s: %s', chat, result)
+                    await jobs.create(chat, 'scan')
                 except ChannelNotResolved:
                     self.journal.set_enabled(chat, False)
                     log.warning('Channel %s is not known to the bot session; sync disabled', chat)
                 except Exception:
-                    log.exception('Sync failed for %s', chat)
-
+                    log.exception('Unable to prepare sync for %s', chat)

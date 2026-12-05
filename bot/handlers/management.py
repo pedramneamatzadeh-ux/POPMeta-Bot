@@ -1,5 +1,6 @@
 """Owner-only Telegram management panels."""
 import logging
+import io
 import httpx
 from telegram import InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -11,7 +12,7 @@ from ..services.captions import ChannelNotResolved
 log = logging.getLogger(__name__)
 
 
-def build_handlers(cfg, service):
+def build_handlers(cfg, service, jobs):
     def authorized(update):
         return bool(update.effective_user and update.effective_user.id == cfg.owner and update.effective_chat and update.effective_chat.type == 'private')
 
@@ -136,13 +137,16 @@ def build_handlers(cfg, service):
         back_db = InlineKeyboardMarkup([[InlineKeyboardButton('⬅️ بازگشت', callback_data=f'db:{chat}')]])
         if action == 'db':
             enabled = service.journal.enabled(chat)
-            tracked = len(service.journal.entries(chat))
-            observed = len(service.journal.observed(chat))
+            tracked = service.journal.db.execute('SELECT COUNT(*) FROM edits WHERE chat=?', (chat,)).fetchone()[0]
+            observed = service.journal.db.execute('SELECT COUNT(*) FROM observed WHERE chat=?', (chat,)).fetchone()[0]
+            job = service.journal.latest_job(chat)
+            job_line = f'\n📋 عملیات: {job[1]} | {job[2]}' if job else ''
             await q.edit_message_text(f'🗄 {name}\n🆔 {chat}\n'
                 f'🔄 همگام‌سازی: {"🟢 روشن" if enabled else "⚪️ خاموش"}\n'
-                f'📝 کپشن‌های ثبت‌شده برای بازگردانی: {tracked}\n📥 فایل‌های جدید دیده‌شده: {observed}', reply_markup=InlineKeyboardMarkup([
+                f'📝 کپشن‌های ثبت‌شده برای بازگردانی: {tracked}\n📥 فایل‌های جدید دیده‌شده: {observed}{job_line}', reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton('🔎 بررسی دسترسی کانال', callback_data=f'check:{chat}')],
                 [InlineKeyboardButton('▶️ شروع / همگام‌سازی', callback_data=f'askscan:{chat}')],
+                [InlineKeyboardButton('📊 پیشرفت و خطاها', callback_data=f'progress:{chat}')],
                 [InlineKeyboardButton('⏸ توقف', callback_data=f'stop:{chat}'), InlineKeyboardButton('↩️ بازگردانی', callback_data=f'askrestore:{chat}')],
                 [InlineKeyboardButton('⬅️ دیتابیس‌ها', callback_data='list:0'), InlineKeyboardButton('🏠 پنل اصلی', callback_data='home:0')]])); return
         if action == 'check':
@@ -161,22 +165,70 @@ def build_handlers(cfg, service):
             text = '⚠️ کپشن فایل‌های این کانال واقعاً تغییر می‌کند. تأیید می‌کنید؟' if action == 'askscan' else '⚠️ همگام‌سازی متوقف و کپشن‌های ثبت‌شده بازگردانده می‌شوند. تأیید می‌کنید؟'
             dest = 'scan' if action == 'askscan' else 'restore'
             await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('✅ تأیید', callback_data=f'{dest}:{chat}'), InlineKeyboardButton('❌ انصراف', callback_data=f'db:{chat}')]])); return
+        if action == 'progress':
+            job = service.journal.latest_job(chat)
+            if not job:
+                await q.edit_message_text('عملیاتی برای این دیتابیس ثبت نشده است.', reply_markup=back_db); return
+            job_id, kind, status, error = job
+            summary = service.journal.job_summary(job_id)
+            completed = summary['total'] - summary['pending']
+            percent = completed * 100 // summary['total'] if summary['total'] else 100
+            status_names = {'running':'در حال اجرا', 'queued':'در صف', 'paused':'متوقف / نیازمند ادامه', 'completed':'پایان‌یافته', 'cancelled':'لغوشده'}
+            reason = {'interrupted':'برنامه قطع یا متوقف شد', 'network_or_access':'خطای شبکه یا دسترسی؛ لاگ را ببینید', 'permission':'دسترسی ویرایش کانال کافی نیست', 'consecutive_errors':'چند خطای متوالی؛ شبکه و لاگ را بررسی کنید', 'owner':'توسط مالک'}.get(error, error or '—')
+            lines = (f'📊 عملیات #{job_id} | {"همگام‌سازی" if kind == "scan" else "بازگردانی"}\n'
+                     f'وضعیت: {status_names.get(status, status)}\n'
+                     f'پیشرفت: {completed} / {summary["total"]} ({percent}٪)\n'
+                     f'باقی‌مانده: {summary["pending"]} | ناموفق: {summary["failed"]}\n'
+                     f'دلیل توقف: {reason}\n\n' + result_text(summary['counts']))
+            buttons = [[InlineKeyboardButton('🔄 بروزرسانی پیشرفت', callback_data=f'progress:{chat}')]]
+            if status in ('running','queued'):
+                buttons.append([InlineKeyboardButton('⏸ توقف موقت', callback_data=f'stop:{chat}')])
+            if status == 'paused':
+                buttons.append([InlineKeyboardButton('▶️ ادامه', callback_data=f'resume:{chat}'), InlineKeyboardButton('❌ لغو عملیات', callback_data=f'askcancel:{chat}')])
+            if summary['failed']:
+                buttons.append([InlineKeyboardButton('📄 گزارش خطاها', callback_data=f'failures:{chat}')])
+                if status in ('completed','cancelled'):
+                    buttons.append([InlineKeyboardButton('🔁 تلاش مجدد خطاها', callback_data=f'askretry:{chat}')])
+            buttons.append([InlineKeyboardButton('⬅️ بازگشت', callback_data=f'db:{chat}')])
+            await q.edit_message_text(lines, reply_markup=InlineKeyboardMarkup(buttons)); return
+        if action == 'failures':
+            job = service.journal.latest_job(chat)
+            if not job: await q.edit_message_text('گزارشی وجود ندارد.', reply_markup=back_db); return
+            rows = service.journal.db.execute("SELECT msg,result FROM job_items WHERE job=? AND state='failed' ORDER BY msg", (job[0],)).fetchall()
+            data = 'message_id,reason\n' + ''.join(f'{mid},{reason}\n' for mid, reason in rows)
+            report = io.BytesIO(data.encode('utf-8')); report.name = f'popmeta-errors-{job[0]}.csv'
+            await q.message.reply_document(document=report, caption=f'گزارش عملیات #{job[0]} — {len(rows)} خطا')
+            return
         if action == 'stop':
-            async with service.lock(chat): service.journal.set_enabled(chat, False)
-            await q.edit_message_text('⏸ همگام‌سازی متوقف شد.', reply_markup=back_db); return
-        if action in ('scan', 'restore'):
-            if action == 'scan':
+            job = jobs.pause(chat)
+            await q.edit_message_text('⏸ همگام‌سازی متوقف شد. اگر عملیاتی در حال اجراست، پس از پایان درخواست جاری متوقف می‌شود.', reply_markup=back_db); return
+        if action in ('askcancel','askretry'):
+            dest = 'canceljob' if action == 'askcancel' else 'retry'
+            text = '⚠️ لغو عملیات؟ تغییرات انجام‌شده خودکار برگردانده نمی‌شوند.' if action == 'askcancel' else '⚠️ تلاش مجدد برای فایل‌های ناموفق؟ این کار ممکن است کپشن‌ها را ویرایش کند.'
+            await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('✅ تأیید', callback_data=f'{dest}:{chat}'), InlineKeyboardButton('❌ انصراف', callback_data=f'progress:{chat}')]])); return
+        if action == 'canceljob':
+            jobs.cancel(chat)
+            await q.edit_message_text('عملیات لغو شد؛ تغییرات قبلی باقی مانده‌اند و با دکمه بازگردانی قابل بررسی هستند.', reply_markup=back_db); return
+        if action in ('scan', 'restore', 'resume', 'retry'):
+            if action in ('scan','resume','retry'):
                 problem = await check_channel(context.bot, chat)
                 if problem:
                     await q.edit_message_text(problem, reply_markup=back_db); return
-            await q.edit_message_text('⏳ عملیات شروع شد؛ منتظر بمانید.')
+            await q.edit_message_text('⏳ در حال آماده‌سازی عملیات؛ لطفاً صبر کنید.')
             try:
-                result = await (service.scan(chat, enable=True) if action == 'scan' else service.restore(chat))
-                await reply_panel('📋 نتیجه عملیات:\n' + result_text(result), reply_markup=back_db)
+                if action in ('scan','restore'):
+                    job_id = await jobs.create(chat, action)
+                elif action == 'resume':
+                    await jobs.resume(chat)
+                    job_id = service.journal.active_job(chat)[0]
+                else:
+                    job_id = await jobs.retry(chat)
+                keyboard = InlineKeyboardMarkup([[InlineKeyboardButton('📊 مشاهده پیشرفت', callback_data=f'progress:{chat}')], [InlineKeyboardButton('⬅️ بازگشت', callback_data=f'db:{chat}')]])
+                await reply_panel(f'✅ عملیات #{job_id} آغاز شد. پیشرفت در دیتابیس محلی ذخیره می‌شود.', reply_markup=keyboard)
             except ChannelNotResolved:
-                await reply_panel('⚠️ نشست ربات هنوز کانال را نمی‌شناسد. از صفحه دیتابیس «بررسی دسترسی کانال» را بزنید و در زمان روشن بودن برنامه یک پیام در کانال بفرستید.', reply_markup=back_db)
+                await reply_panel('⚠️ نشست ربات هنوز کانال را نمی‌شناسد؛ عضویت و دسترسی را بررسی کنید.', reply_markup=back_db)
             except (ChannelPrivateError, ChannelInvalidError):
-                await reply_panel('❌ نشست ربات به این کانال دسترسی ندارد یا کانال نامعتبر است؛ عضویت و مدیر بودن ربات را بررسی کنید.', reply_markup=back_db)
+                await reply_panel('❌ نشست ربات به این کانال دسترسی ندارد یا کانال نامعتبر است.', reply_markup=back_db)
             except FloodWaitError as err:
                 await reply_panel(f'⏳ تلگرام درخواست‌ها را محدود کرد؛ پس از {err.seconds} ثانیه دوباره تلاش کنید.', reply_markup=back_db)
             except httpx.HTTPStatusError as err:
@@ -184,8 +236,10 @@ def build_handlers(cfg, service):
                 await reply_panel('❌ ' + reason, reply_markup=back_db)
             except httpx.RequestError:
                 await reply_panel('❌ ارتباط با API آپلودر برقرار نشد؛ شبکه و اجرای API را بررسی کنید.', reply_markup=back_db)
+            except ValueError:
+                await reply_panel('⚠️ عملیات دیگری فعال/متوقف است یا فایلی برای تلاش مجدد وجود ندارد. ابتدا پیشرفت را بررسی و عملیات قبلی را ادامه یا لغو کنید.', reply_markup=back_db)
             except Exception:
-                log.exception('Operation failed')
-                await reply_panel('❌ عملیات کامل نشد؛ دسترسی کانال و گزارش سرور را بررسی کنید. وضعیت همگام‌سازی را در پنل ببینید.', reply_markup=back_db)
+                log.exception('Operation preparation failed')
+                await reply_panel('❌ آماده‌سازی کامل نشد؛ دسترسی کانال و گزارش سرور را بررسی کنید.', reply_markup=back_db)
 
     return menu, text_menu, callback
