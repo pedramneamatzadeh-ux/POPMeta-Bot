@@ -30,3 +30,13 @@ class APITests(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertRaises(httpx.HTTPStatusError): await api.uploads(1)
         finally: await api.close()
+    async def test_uploads_all_statuses_omits_status_filter(self):
+        seen=[]
+        def handler(request):
+            seen.append(request)
+            return httpx.Response(200, json={'items':[], 'pagination':{'has_more':False}})
+        api=UploaderAPI('http://localhost','x',httpx.MockTransport(handler))
+        try:
+            await api.uploads(-1001,status=None)
+            self.assertNotIn('status',seen[0].url.params)
+        finally: await api.close()

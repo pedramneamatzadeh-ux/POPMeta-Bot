@@ -18,7 +18,7 @@ async def check_channel(bot, chat):
 
 
 def result_text(result):
-    labels = {'edited': 'ویرایش‌شده', 'skipped': 'بدون تغییر', 'conflict': 'تداخل / ردشده',
+    labels = {'discovered': 'فایل‌های شناسایی‌شده', 'edited': 'ویرایش‌شده', 'skipped': 'بدون تغییر', 'conflict': 'تداخل / ردشده',
               'error': 'خطا یا پیام در دسترس نبود', 'restored': 'بازگردانده‌شده',
               'permission': 'خطا: ربات دسترسی ویرایش ندارد',
               'not_authorized': 'خطا: تلگرام اجازه ویرایش این پیام را نداد',

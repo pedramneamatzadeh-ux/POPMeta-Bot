@@ -1,6 +1,8 @@
 """Owner-only Telegram management panels."""
 import logging
+import asyncio
 import io
+import re
 import httpx
 from telegram import InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -67,7 +69,22 @@ def build_handlers(cfg, service, jobs):
     async def text_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not authorized(update): return
         text, message = update.effective_message.text, update.effective_message
+        waiting = context.user_data.get('discovery_input')
+        if waiting is not None and text not in (DATABASES, STATS, SETTINGS, HELP):
+            translated = text.strip().translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))
+            match = re.fullmatch(r'(?:https?://t\.me/c/(\d+)/)?(\d+)(?:/)?', translated)
+            if not match or (match.group(1) and str(waiting) != '-100' + match.group(1)):
+                await message.reply_text('❌ فقط آیدی عددی آخرین پیام یا لینک خصوصی همان کانال را بفرستید. برای خروج، یکی از دکمه‌های منوی اصلی را بزنید.'); return
+            end = int(match.group(2))
+            if not 1 <= end <= 2147483647:
+                await message.reply_text('❌ آیدی پیام معتبر نیست.'); return
+            context.user_data.pop('discovery_input', None)
+            context.user_data['discovery_limit'] = (waiting, end)
+            sent = await message.reply_text(f'🔎 بررسی آیدی‌های ۱ تا {end} ممکن است طولانی و محدود به سرعت تلگرام باشد. فقط فایل‌ها ثبت می‌شوند و کپشنی تغییر نمی‌کند. همگام‌سازی این کانال متوقف می‌شود. ادامه می‌دهید؟', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('✅ تأیید بررسی', callback_data=f'discover:{waiting}'), InlineKeyboardButton('❌ انصراف', callback_data=f'db:{waiting}')]]))
+            context.user_data['panel_message_id'] = sent.message_id
+            return
         if text not in (DATABASES, STATS, SETTINGS, HELP): return
+        context.user_data.pop('discovery_input', None)
         await close_panel(context)
         back = InlineKeyboardMarkup([[InlineKeyboardButton('🏠 منوی اصلی', callback_data='home:0')]])
         sent = None
@@ -100,6 +117,7 @@ def build_handlers(cfg, service, jobs):
         except (ValueError, AttributeError):
             await q.answer('درخواست نامعتبر', show_alert=True); return
         await q.answer()
+        if action != 'askdiscover': context.user_data.pop('discovery_input', None)
         async def reply_panel(text, **kwargs):
             # A long operation may finish after the owner opens another panel.
             # Deliver its result without reopening the old panel in that case.
@@ -129,7 +147,14 @@ def build_handlers(cfg, service, jobs):
                 log.exception('Could not read channels')
                 await q.edit_message_text('❌ پاسخ API نامعتبر است؛ گزارش سرور را بررسی کنید.', reply_markup=back_home)
             return
-        chat = number
+        selected_job = None
+        if action in ('progressid', 'resumeid', 'cancelid', 'askcancelid', 'failuresid'):
+            selected_job = service.journal.job(number)
+            if not selected_job:
+                await q.edit_message_text('عملیات مورد نظر پیدا نشد.', reply_markup=back_home); return
+            chat = selected_job[1]
+        else:
+            chat = number
         try:
             name = context.user_data.get('channels', {})[chat]
         except KeyError:
@@ -145,10 +170,49 @@ def build_handlers(cfg, service, jobs):
                 f'🔄 همگام‌سازی: {"🟢 روشن" if enabled else "⚪️ خاموش"}\n'
                 f'📝 کپشن‌های ثبت‌شده برای بازگردانی: {tracked}\n📥 فایل‌های جدید دیده‌شده: {observed}{job_line}', reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton('🔎 بررسی دسترسی کانال', callback_data=f'check:{chat}')],
-                [InlineKeyboardButton('▶️ شروع / همگام‌سازی', callback_data=f'askscan:{chat}')],
+                [InlineKeyboardButton('▶️ شروع / همگام‌سازی', callback_data=f'askscan:{chat}'), InlineKeyboardButton('🔄 بررسی مجدد آیدی‌ها', callback_data=f'askrescan:{chat}')],
+                [InlineKeyboardButton('📋 فایل‌های بدون مشخصات', callback_data=f'unknown:{chat}')],
+                [InlineKeyboardButton('🔍 شناسایی فایل‌های قدیمی', callback_data=f'askdiscover:{chat}')],
                 [InlineKeyboardButton('📊 پیشرفت و خطاها', callback_data=f'progress:{chat}')],
-                [InlineKeyboardButton('⏸ توقف', callback_data=f'stop:{chat}'), InlineKeyboardButton('↩️ بازگردانی', callback_data=f'askrestore:{chat}')],
+                [InlineKeyboardButton('⏸ توقف', style='primary', callback_data=f'stop:{chat}'), InlineKeyboardButton('↩️ بازگردانی', style='primary', callback_data=f'askrestore:{chat}')],
                 [InlineKeyboardButton('⬅️ دیتابیس‌ها', callback_data='list:0'), InlineKeyboardButton('🏠 پنل اصلی', callback_data='home:0')]])); return
+        if action == 'askdiscover':
+            context.user_data['discovery_input'] = chat
+            await q.edit_message_text('🔍 شناسایی فایل‌های قدیمی\n\nآیدی عددی آخرین پیام کانال یا لینک خصوصی همان پیام را بفرستید. ربات از ۱ تا آن آیدی بررسی می‌کند. آیدی آخر باید دستی مشخص شود؛ ربات به تاریخچهٔ کامل کانال دسترسی ندارد. این عملیات صرفاً فایل‌ها را ثبت می‌کند و ممکن است طولانی باشد.\n\nبرای انصراف از منوی اصلی استفاده کنید.', reply_markup=back_db); return
+        if action in ('unknown', 'unprev', 'unnext'):
+            try:
+                if action == 'unknown':
+                    records = await service.api.uploads(chat, status=None)
+                    registered, invalid = set(), 0
+                    for row in records:
+                        ids = row.get('channel_message_ids')
+                        if row.get('channel_messages_parse_ok') is not True or not isinstance(ids, list) or any(not isinstance(i, int) or isinstance(i, bool) or i <= 0 for i in ids):
+                            invalid += 1; continue
+                        registered.update(ids)
+                    values = sorted(set(service.journal.observed(chat)) - registered)
+                    context.user_data['unknown_files'] = (chat, values, invalid, 0)
+                current = context.user_data.get('unknown_files')
+                if not current or current[0] != chat:
+                    await q.edit_message_text('فهرست منقضی شده است؛ دوباره آن را باز کنید.', reply_markup=back_db); return
+                _, values, invalid, page = current
+                page = max(0, min(page + (-1 if action == 'unprev' else 1 if action == 'unnext' else 0), max(0,(len(values)-1)//15)))
+                context.user_data['unknown_files'] = (chat, values, invalid, page)
+                prefix = str(chat)[4:] if str(chat).startswith('-100') else None
+                lines = [f'{mid} — https://t.me/c/{prefix}/{mid}' if prefix else str(mid) for mid in values[page*15:page*15+15]]
+                text = f'📋 فایل‌های شناسایی‌شده بدون رکورد آپلودر: {len(values)} | صفحه {page+1}\n' + ('⚠️ برخی رکوردهای آپلودر آیدی نامعتبر دارند؛ نتایج قطعی نیستند.\n' if invalid else '') + ('\n'.join(lines) if lines else 'فایلی پیدا نشد.')
+                nav = []
+                if page: nav.append(InlineKeyboardButton('⬅️ قبلی', callback_data=f'unprev:{chat}'))
+                if (page+1)*15 < len(values): nav.append(InlineKeyboardButton('بعدی ➡️', callback_data=f'unnext:{chat}'))
+                buttons = ([nav] if nav else []) + [[InlineKeyboardButton('🔄 بروزرسانی', callback_data=f'unknown:{chat}')],[InlineKeyboardButton('⬅️ بازگشت', callback_data=f'db:{chat}')]]
+                await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons), disable_web_page_preview=True)
+            except httpx.HTTPStatusError as err:
+                await q.edit_message_text(f'❌ API آپلودر خطای HTTP {err.response.status_code} داد.', reply_markup=back_db)
+            except httpx.RequestError:
+                await q.edit_message_text('❌ ارتباط با API آپلودر برقرار نشد.', reply_markup=back_db)
+            except Exception:
+                log.exception('Unknown files listing failed')
+                await q.edit_message_text('❌ دریافت لیست کامل ممکن نشد؛ گزارش سرور را بررسی کنید.', reply_markup=back_db)
+            return
         if action == 'check':
             problem = await check_channel(context.bot, chat)
             if not problem:
@@ -161,38 +225,58 @@ def build_handlers(cfg, service, jobs):
                     log.exception('Channel session check failed')
                     problem = '⚠️ بررسی نشست تلگرام ناموفق بود؛ شبکه و گزارش سرور را بررسی کنید.'
             await q.edit_message_text(problem, reply_markup=back_db); return
-        if action in ('askscan', 'askrestore'):
-            text = '⚠️ کپشن فایل‌های این کانال واقعاً تغییر می‌کند. تأیید می‌کنید؟' if action == 'askscan' else '⚠️ همگام‌سازی متوقف و کپشن‌های ثبت‌شده بازگردانده می‌شوند. تأیید می‌کنید؟'
-            dest = 'scan' if action == 'askscan' else 'restore'
+        if action in ('askscan', 'askrescan', 'askrestore'):
+            text = '⚠️ کپشن فایل‌های این کانال واقعاً تغییر می‌کند. تأیید می‌کنید؟' if action in ('askscan', 'askrescan') else '⚠️ همگام‌سازی متوقف و کپشن‌های ثبت‌شده بازگردانده می‌شوند. تأیید می‌کنید؟'
+            dest = 'scan' if action in ('askscan', 'askrescan') else 'restore'
             await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('✅ تأیید', callback_data=f'{dest}:{chat}'), InlineKeyboardButton('❌ انصراف', callback_data=f'db:{chat}')]])); return
-        if action == 'progress':
-            job = service.journal.latest_job(chat)
+        if action in ('progress', 'progressid'):
+            job = (selected_job[0], selected_job[2], selected_job[3], selected_job[4]) if selected_job else service.journal.active_job(chat) or service.journal.latest_job(chat)
             if not job:
                 await q.edit_message_text('عملیاتی برای این دیتابیس ثبت نشده است.', reply_markup=back_db); return
             job_id, kind, status, error = job
             summary = service.journal.job_summary(job_id)
             completed = summary['total'] - summary['pending']
             percent = completed * 100 // summary['total'] if summary['total'] else 100
-            status_names = {'running':'در حال اجرا', 'queued':'در صف', 'paused':'متوقف / نیازمند ادامه', 'completed':'پایان‌یافته', 'cancelled':'لغوشده'}
+            status_names = {'running':'در حال اجرا', 'queued':'در صف', 'paused':'متوقف / نیازمند ادامه', 'suspended':'متوقف و محفوظ', 'completed':'پایان‌یافته', 'cancelled':'لغوشده'}
             reason = {'interrupted':'برنامه قطع یا متوقف شد', 'network_or_access':'خطای شبکه یا دسترسی؛ لاگ را ببینید', 'permission':'دسترسی ویرایش کانال کافی نیست', 'consecutive_errors':'چند خطای متوالی؛ شبکه و لاگ را بررسی کنید', 'owner':'توسط مالک'}.get(error, error or '—')
-            lines = (f'📊 عملیات #{job_id} | {"همگام‌سازی" if kind == "scan" else "بازگردانی"}\n'
+            kind_label = {'scan':'همگام‌سازی', 'restore':'بازگردانی', 'discover':'شناسایی فایل‌ها'}.get(kind, kind)
+            lines = (f'📊 عملیات #{job_id} | {kind_label}\n'
                      f'وضعیت: {status_names.get(status, status)}\n'
                      f'پیشرفت: {completed} / {summary["total"]} ({percent}٪)\n'
                      f'باقی‌مانده: {summary["pending"]} | ناموفق: {summary["failed"]}\n'
                      f'دلیل توقف: {reason}\n\n' + result_text(summary['counts']))
             buttons = [[InlineKeyboardButton('🔄 بروزرسانی پیشرفت', callback_data=f'progress:{chat}')]]
             if status in ('running','queued'):
-                buttons.append([InlineKeyboardButton('⏸ توقف موقت', callback_data=f'stop:{chat}')])
+                buttons.append([InlineKeyboardButton('⏸ توقف موقت', style='primary', callback_data=f'stop:{chat}')])
             if status == 'paused':
-                buttons.append([InlineKeyboardButton('▶️ ادامه', callback_data=f'resume:{chat}'), InlineKeyboardButton('❌ لغو عملیات', callback_data=f'askcancel:{chat}')])
+                buttons.append([InlineKeyboardButton('▶️ ادامه بررسی' if kind == 'discover' else '▶️ ادامه', callback_data=f'resume:{chat}'), InlineKeyboardButton('❌ لغو عملیات', callback_data=f'askcancel:{chat}')])
+            if status == 'suspended':
+                buttons.append([InlineKeyboardButton('▶️ ادامه بررسی', callback_data=f'resumeid:{job_id}'), InlineKeyboardButton('❌ لغو عملیات', callback_data=f'askcancelid:{job_id}')])
             if summary['failed']:
-                buttons.append([InlineKeyboardButton('📄 گزارش خطاها', callback_data=f'failures:{chat}')])
+                buttons.append([InlineKeyboardButton('📄 گزارش خطاها', callback_data=(f'failuresid:{job_id}' if selected_job else f'failures:{chat}'))])
                 if status in ('completed','cancelled'):
                     buttons.append([InlineKeyboardButton('🔁 تلاش مجدد خطاها', callback_data=f'askretry:{chat}')])
+            suspended = service.journal.suspended_jobs(chat)
+            if suspended:
+                buttons.append([InlineKeyboardButton(f'📌 عملیات محفوظ ({len(suspended)})', style='primary', callback_data=f'saved:{chat}')])
             buttons.append([InlineKeyboardButton('⬅️ بازگشت', callback_data=f'db:{chat}')])
             await q.edit_message_text(lines, reply_markup=InlineKeyboardMarkup(buttons)); return
-        if action == 'failures':
-            job = service.journal.latest_job(chat)
+        if action in ('saved', 'savedprev', 'savednext'):
+            saved = service.journal.suspended_jobs(chat)
+            pages = context.user_data.setdefault('saved_pages', {})
+            page = 0 if action == 'saved' else pages.get(chat, 0) + (-1 if action == 'savedprev' else 1)
+            page = max(0, min(page, max(0, (len(saved)-1)//8)))
+            pages[chat] = page
+            labels = {'scan':'همگام‌سازی', 'restore':'بازگردانی', 'discover':'شناسایی فایل‌ها'}
+            buttons = [[InlineKeyboardButton(f'📌 #{sid} | {labels.get(kind, kind)}', style='primary', callback_data=f'progressid:{sid}')] for sid, kind, _, _ in saved[page*8:page*8+8]]
+            nav = []
+            if page: nav.append(InlineKeyboardButton('⬅️ قبلی', callback_data=f'savedprev:{chat}'))
+            if (page+1)*8 < len(saved): nav.append(InlineKeyboardButton('بعدی ➡️', callback_data=f'savednext:{chat}'))
+            if nav: buttons.append(nav)
+            buttons.append([InlineKeyboardButton('⬅️ پیشرفت', callback_data=f'progress:{chat}')])
+            await q.edit_message_text(f'📌 عملیات محفوظ | صفحه {page+1}\nیکی را برای مشاهده و ادامه انتخاب کنید.' if saved else 'عملیات محفوظی وجود ندارد.', reply_markup=InlineKeyboardMarkup(buttons)); return
+        if action in ('failures', 'failuresid'):
+            job = (selected_job[0], selected_job[2], selected_job[3], selected_job[4]) if selected_job else service.journal.active_job(chat) or service.journal.latest_job(chat)
             if not job: await q.edit_message_text('گزارشی وجود ندارد.', reply_markup=back_db); return
             rows = service.journal.db.execute("SELECT msg,result FROM job_items WHERE job=? AND state='failed' ORDER BY msg", (job[0],)).fetchall()
             data = 'message_id,reason\n' + ''.join(f'{mid},{reason}\n' for mid, reason in rows)
@@ -202,6 +286,13 @@ def build_handlers(cfg, service, jobs):
         if action == 'stop':
             job = jobs.pause(chat)
             await q.edit_message_text('⏸ همگام‌سازی متوقف شد. اگر عملیاتی در حال اجراست، پس از پایان درخواست جاری متوقف می‌شود.', reply_markup=back_db); return
+        if action == 'askcancelid':
+            await q.edit_message_text('⚠️ لغو عملیات متوقف‌شده؟ پیشرفت باقی‌مانده از دست می‌رود اما تغییرات قبلی برگردانده نمی‌شوند.', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('✅ تأیید', callback_data=f'cancelid:{number}'), InlineKeyboardButton('❌ انصراف', callback_data=f'progressid:{number}')]])); return
+        if action == 'cancelid':
+            if selected_job[3] != 'suspended':
+                await q.edit_message_text('این عملیات دیگر در حالت متوقف محفوظ نیست.', reply_markup=back_db); return
+            service.journal.job_status(number, 'cancelled', 'owner')
+            await q.edit_message_text('عملیات متوقف‌شده لغو شد؛ تغییرات قبلی باقی ماندند.', reply_markup=back_db); return
         if action in ('askcancel','askretry'):
             dest = 'canceljob' if action == 'askcancel' else 'retry'
             text = '⚠️ لغو عملیات؟ تغییرات انجام‌شده خودکار برگردانده نمی‌شوند.' if action == 'askcancel' else '⚠️ تلاش مجدد برای فایل‌های ناموفق؟ این کار ممکن است کپشن‌ها را ویرایش کند.'
@@ -209,8 +300,61 @@ def build_handlers(cfg, service, jobs):
         if action == 'canceljob':
             jobs.cancel(chat)
             await q.edit_message_text('عملیات لغو شد؛ تغییرات قبلی باقی مانده‌اند و با دکمه بازگردانی قابل بررسی هستند.', reply_markup=back_db); return
-        if action in ('scan', 'restore', 'resume', 'retry'):
-            if action in ('scan','resume','retry'):
+        if action == 'keep':
+            pending = context.user_data.pop('pending_switch', None)
+            active = service.journal.global_active_job()
+            if pending and active and active[3] == 'paused':
+                try:
+                    await jobs.resume(active[1])
+                    await q.edit_message_text('▶️ عملیات قبلی ادامه یافت.', reply_markup=back_db)
+                except Exception:
+                    log.exception('Could not resume existing job')
+                    await q.edit_message_text('⚠️ ادامه عملیات قبلی ممکن نشد؛ وضعیت دسترسی و پیشرفت آن را بررسی کنید.', reply_markup=back_db)
+            else:
+                await q.edit_message_text('✅ عملیات فعلی بدون تغییر ادامه می‌یابد.', reply_markup=back_db)
+            return
+        switch = action == 'switch'
+        if switch:
+            pending = context.user_data.pop('pending_switch', None)
+            if not pending or pending[1] != chat:
+                await q.edit_message_text('درخواست منقضی شده است؛ دوباره تلاش کنید.', reply_markup=back_db); return
+            action, _, target_job, expected = pending
+            active = service.journal.global_active_job()
+            if active and active[0] != expected:
+                await q.edit_message_text('⚠️ عملیات جاری تغییر کرده است؛ دوباره درخواست بدهید.', reply_markup=back_db); return
+            if not active and jobs.preparing:
+                preparing_chat = next(iter(jobs.preparing))
+                jobs.pause(preparing_chat)
+                await q.edit_message_text('⏳ در حال توقف آماده‌سازی عملیات قبلی.')
+                for _ in range(100):
+                    if not jobs.preparing: break
+                    await asyncio.sleep(.1)
+                if jobs.preparing:
+                    await reply_panel('⚠️ آماده‌سازی قبلی هنوز متوقف نشده؛ کمی بعد دوباره تلاش کنید.', reply_markup=back_db); return
+            if active:
+                await q.edit_message_text('⏳ در حال توقف عملیات قبلی؛ درخواست جاری ممکن است چند لحظه طول بکشد.')
+                try:
+                    await jobs.suspend_for_switch(active[1])
+                except Exception:
+                    log.exception('Could not stop prior operation')
+                    await reply_panel('⚠️ عملیات قبلی هنوز در حال توقف است؛ پیشرفت آن محفوظ است. پس از چند لحظه دوباره درخواست بدهید.', reply_markup=back_db); return
+        else:
+            target_job = selected_job[0] if selected_job else None
+        if action in ('scan', 'restore', 'resume', 'resumeid', 'retry', 'discover'):
+            if action == 'discover':
+                saved = context.user_data.get('discovery_limit')
+                if not saved or saved[0] != chat:
+                    await q.edit_message_text('❌ محدوده بررسی منقضی شده است؛ ابتدا آیدی آخر را دوباره بفرستید.', reply_markup=back_db); return
+            active = service.journal.global_active_job()
+            # Resume is allowed only for the paused job it explicitly refers to.
+            same_paused = bool(action == 'resume' and active and active[1] == chat and active[3] == 'paused')
+            if active and not same_paused:
+                context.user_data['pending_switch'] = (action, chat, target_job, active[0])
+                await q.edit_message_text(f'⚠️ عملیات سنگین #{active[0]} در دیتابیس {active[1]} در جریان یا متوقف است. برای شروع کار جدید باید آن را متوقف کنیم؛ پیشرفت و تغییرات تا اینجا حفظ می‌شود و بعداً از «پیشرفت» قابل ادامه است. کدام را انتخاب می‌کنید؟', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⏸ توقف و شروع کار جدید', style='primary', callback_data=f'switch:{chat}')], [InlineKeyboardButton('▶️ ادامه عملیات فعلی', callback_data=f'keep:{chat}')]])); return
+            if jobs.preparing:
+                context.user_data['pending_switch'] = (action, chat, target_job, None)
+                await q.edit_message_text('⏳ عملیات دیگری در حال آماده‌سازی است. می‌خواهید آن را متوقف کنیم و کار جدید را شروع کنیم؟', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⏸ توقف و شروع کار جدید', style='primary', callback_data=f'switch:{chat}')], [InlineKeyboardButton('▶️ ادامه عملیات فعلی', callback_data=f'keep:{chat}')]])); return
+            if action in ('scan','resume','resumeid','retry','discover'):
                 problem = await check_channel(context.bot, chat)
                 if problem:
                     await q.edit_message_text(problem, reply_markup=back_db); return
@@ -218,9 +362,15 @@ def build_handlers(cfg, service, jobs):
             try:
                 if action in ('scan','restore'):
                     job_id = await jobs.create(chat, action)
+                elif action == 'discover':
+                    job_id = await jobs.create(chat, 'discover', discovery_end=saved[1])
+                    context.user_data.pop('discovery_limit', None)
                 elif action == 'resume':
                     await jobs.resume(chat)
                     job_id = service.journal.active_job(chat)[0]
+                elif action == 'resumeid':
+                    await jobs.resume_suspended(chat, target_job)
+                    job_id = target_job
                 else:
                     job_id = await jobs.retry(chat)
                 keyboard = InlineKeyboardMarkup([[InlineKeyboardButton('📊 مشاهده پیشرفت', callback_data=f'progress:{chat}')], [InlineKeyboardButton('⬅️ بازگشت', callback_data=f'db:{chat}')]])
@@ -237,7 +387,7 @@ def build_handlers(cfg, service, jobs):
             except httpx.RequestError:
                 await reply_panel('❌ ارتباط با API آپلودر برقرار نشد؛ شبکه و اجرای API را بررسی کنید.', reply_markup=back_db)
             except ValueError:
-                await reply_panel('⚠️ عملیات دیگری فعال/متوقف است یا فایلی برای تلاش مجدد وجود ندارد. ابتدا پیشرفت را بررسی و عملیات قبلی را ادامه یا لغو کنید.', reply_markup=back_db)
+                await reply_panel('⚠️ عملیات دیگری فعال/متوقف است، هنوز در حال توقف است یا فایلی برای تلاش مجدد وجود ندارد. پیشرفت را بررسی کنید.', reply_markup=back_db)
             except Exception:
                 log.exception('Operation preparation failed')
                 await reply_panel('❌ آماده‌سازی کامل نشد؛ دسترسی کانال و گزارش سرور را بررسی کنید.', reply_markup=back_db)

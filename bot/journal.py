@@ -43,6 +43,9 @@ class Journal:
                 state TEXT NOT NULL DEFAULT 'pending', result TEXT,
                 PRIMARY KEY(job, msg), FOREIGN KEY(job) REFERENCES jobs(id)
             );
+            CREATE TABLE IF NOT EXISTS discovery (
+                job INTEGER PRIMARY KEY, next_id INTEGER NOT NULL, max_id INTEGER NOT NULL, found INTEGER NOT NULL DEFAULT 0
+            );
             CREATE INDEX IF NOT EXISTS idx_jobs_chat ON jobs(chat, id DESC);
             CREATE INDEX IF NOT EXISTS idx_job_items_state ON job_items(job, state, msg);
         ''')
@@ -54,23 +57,29 @@ class Journal:
     def active_job(self, chat):
         return self.db.execute("SELECT id,kind,status,error FROM jobs WHERE chat=? AND status IN ('queued','running','paused') ORDER BY id DESC LIMIT 1", (chat,)).fetchone()
 
+    def global_active_job(self, except_id=None):
+        return self.db.execute("SELECT id,chat,kind,status FROM jobs WHERE status IN ('queued','running','paused') AND id != COALESCE(?, -1) ORDER BY id DESC LIMIT 1", (except_id,)).fetchone()
+
     def job(self, job_id):
         return self.db.execute('SELECT id,chat,kind,status,error FROM jobs WHERE id=?', (job_id,)).fetchone()
 
     def latest_job(self, chat):
         return self.db.execute('SELECT id,kind,status,error FROM jobs WHERE chat=? ORDER BY id DESC LIMIT 1', (chat,)).fetchone()
 
-    def create_job(self, chat, kind, items):
+    def create_job(self, chat, kind, items, discovery_end=None):
         # Insert snapshot and job atomically; partial preparation cannot be executed.
         with self.db:
-            if self.active_job(chat):
+            if self.global_active_job():
                 raise ValueError('active job exists')
             cur = self.db.execute("INSERT INTO jobs(chat,kind,status) VALUES (?,?,'queued')", (chat,kind))
             job_id = cur.lastrowid
+            if discovery_end is not None:
+                self.db.execute('INSERT INTO discovery(job,next_id,max_id) VALUES (?,1,?)', (job_id,discovery_end))
             # Retain a bounded history; never prune active/paused jobs.
             old = [r[0] for r in self.db.execute(
                 "SELECT id FROM jobs WHERE chat=? AND status IN ('completed','cancelled') ORDER BY id DESC LIMIT -1 OFFSET 4", (chat,))]
             for previous in old:
+                self.db.execute('DELETE FROM discovery WHERE job=?', (previous,))
                 self.db.execute('DELETE FROM job_items WHERE job=?', (previous,))
                 self.db.execute('DELETE FROM jobs WHERE id=?', (previous,))
             self.db.executemany('INSERT INTO job_items(job,msg,meta,state,result) VALUES (?,?,?,?,?)',
@@ -88,6 +97,10 @@ class Journal:
         self.db.execute("UPDATE job_items SET state=?,result=? WHERE job=? AND msg=? AND state='pending'", (state,result,job_id,msg)); self.db.commit()
 
     def job_summary(self, job_id):
+        discovery = self.discovery_progress(job_id)
+        if discovery:
+            next_id, maximum, found = discovery
+            return {'total': maximum, 'pending': max(0, maximum-next_id+1), 'failed': 0, 'counts': {'discovered': found}}
         rows = self.db.execute('SELECT state, result, COUNT(*) FROM job_items WHERE job=? GROUP BY state,result', (job_id,)).fetchall()
         total = sum(row[2] for row in rows)
         pending = sum(row[2] for row in rows if row[0] == 'pending')
@@ -101,3 +114,15 @@ class Journal:
     def retry_failed(self, job_id):
         with self.db:
             self.db.execute("UPDATE job_items SET state='pending',result=NULL WHERE job=? AND state='failed'", (job_id,))
+
+    def suspended_jobs(self, chat):
+        return self.db.execute("SELECT id,kind,status,error FROM jobs WHERE chat=? AND status='suspended' ORDER BY id DESC", (chat,)).fetchall()
+
+    def discovery_progress(self, job):
+        return self.db.execute('SELECT next_id,max_id,found FROM discovery WHERE job=?', (job,)).fetchone()
+
+    def record_discovery(self, job, chat, next_id, found):
+        # Cursor and discovered IDs advance together, even across power loss.
+        with self.db:
+            self.db.executemany('INSERT OR IGNORE INTO observed(chat,msg) VALUES (?,?)', ((chat,mid) for mid in found))
+            self.db.execute('UPDATE discovery SET next_id=?,found=found+? WHERE job=?', (next_id,len(found),job))

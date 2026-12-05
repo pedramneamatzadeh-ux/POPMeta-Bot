@@ -5,6 +5,7 @@ import logging
 import pickle
 import time
 from telethon.errors import FloodWaitError
+from telethon.tl.types import MessageMediaDocument
 from ..metadata import caption, index_records
 
 log = logging.getLogger(__name__)
@@ -18,14 +19,16 @@ class Jobs:
         self.generation = {}
         self.journal.init_jobs()
 
-    async def create(self, chat, kind):
-        if kind not in ('scan', 'restore'): raise ValueError('invalid job kind')
-        if chat in self.preparing or self.journal.active_job(chat): raise ValueError('active job exists')
+    async def create(self, chat, kind, discovery_end=None):
+        if kind not in ('scan', 'restore', 'discover'): raise ValueError('invalid job kind')
+        if kind == 'discover' and (not isinstance(discovery_end, int) or not 1 <= discovery_end <= 2147483647):
+            raise ValueError('invalid discovery limit')
+        if self.preparing or self.journal.global_active_job(): raise ValueError('active job exists')
         self.preparing.add(chat)
         generation = self.generation.get(chat, 0)
         try:
             async with self.service.lock(chat):
-                if self.journal.active_job(chat): raise ValueError('active job exists')
+                if self.journal.global_active_job(): raise ValueError('active job exists')
                 await self.service.resolve_channel(chat)
                 if kind == 'scan':
                     records = await self.service.api.uploads(chat)
@@ -33,13 +36,16 @@ class Jobs:
                     ids = sorted(set(metadata) | set(self.journal.observed(chat)) | conflicts)
                     items = [(mid, json.dumps(metadata[mid], ensure_ascii=False) if mid in metadata else None,
                               'failed' if mid in conflicts else 'pending', 'conflict' if mid in conflicts else None) for mid in ids]
-                else:
+                elif kind == 'restore':
                     # Stop updates before taking the snapshot so new changes cannot race restore.
                     self.journal.set_enabled(chat, False)
                     items = [(mid, None, 'pending', None) for mid, *_ in self.journal.entries(chat)]
+                else:
+                    self.journal.set_enabled(chat, False)
+                    items = []
                 if generation != self.generation.get(chat, 0):
                     raise ValueError('operation stopped during preparation')
-                job_id = self.journal.create_job(chat, kind, items)
+                job_id = self.journal.create_job(chat, kind, items, discovery_end if kind == 'discover' else None)
                 if kind == 'scan': self.journal.set_enabled(chat, True)
             self.launch(job_id)
             return job_id
@@ -72,6 +78,63 @@ class Jobs:
         if job: self.journal.job_status(job[0], 'cancelled', 'owner')
         return job
 
+    async def suspend_for_switch(self, chat):
+        job = self.pause(chat)
+        if not job:
+            return None
+        task = self.tasks.get(job[0])
+        if task and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=10)
+            except asyncio.TimeoutError:
+                raise ValueError('previous job is still stopping')
+        current = self.journal.job(job[0])
+        if not current or current[3] != 'paused': raise ValueError('job no longer paused')
+        self.journal.job_status(job[0], 'suspended', 'owner')
+        return job[0]
+
+    async def resume_suspended(self, chat, job_id):
+        job = self.journal.job(job_id)
+        if not job or job[1] != chat or job[3] != 'suspended' or self.journal.global_active_job():
+            raise ValueError('job cannot be resumed')
+        self.journal.job_status(job_id, 'paused', 'owner')
+        try:
+            await self.resume(chat)
+        except BaseException:
+            if self.journal.job(job_id)[3] == 'paused':
+                self.journal.job_status(job_id, 'suspended', 'owner')
+            raise
+
+    async def discover_batch(self, job_id, chat):
+        state = self.journal.discovery_progress(job_id)
+        if not state: raise RuntimeError('missing discovery cursor')
+        next_id, end, _ = state
+        if next_id > end:
+            self.journal.job_status(job_id, 'completed')
+            return False
+        remaining = self.service.cooldown_remaining()
+        if remaining and not await self.wait_flood(job_id, remaining): return False
+        last = min(end, next_id + 49)
+        try:
+            messages = await self.service.client.get_messages(chat, ids=list(range(next_id,last+1)))
+        except FloodWaitError as err:
+            await self.wait_flood(job_id, err.seconds)
+            return True
+        if len(messages) != last-next_id+1:
+            raise RuntimeError('Telegram returned an incomplete discovery batch')
+        if any(msg is not None and getattr(msg, 'id', None) != mid
+               for mid, msg in zip(range(next_id, last+1), messages)):
+            raise RuntimeError('Telegram returned misaligned discovery messages')
+        found = [mid for mid,msg in zip(range(next_id,last+1),messages)
+                 if msg is not None and isinstance(msg.media, MessageMediaDocument)]
+        # Persist the whole successful batch even if the owner paused while it was in flight.
+        self.journal.record_discovery(job_id,chat,last+1,found)
+        # Bound reads, including empty ranges; pause remains responsive during the wait.
+        for _ in range(max(1, int(self.service.cfg.delay))):
+            if self.journal.job(job_id)[3] != 'running': break
+            await asyncio.sleep(1)
+        return True
+
     async def refresh_scan(self, job_id, chat):
         # Refresh pending targets on resume and periodically during long runs.
         records = await self.service.api.uploads(chat)
@@ -91,12 +154,13 @@ class Jobs:
                 self.journal.db.execute("INSERT OR IGNORE INTO job_items(job,msg,meta,state) VALUES (?,?,?,'pending')", (job_id,mid,json.dumps(meta,ensure_ascii=False)))
 
     async def resume(self, chat):
-        if chat in self.preparing: raise ValueError('job is preparing')
+        if self.preparing: raise ValueError('job is preparing')
         self.preparing.add(chat)
         generation = self.generation.get(chat, 0)
         try:
             job = self.journal.active_job(chat)
             if not job or job[2] != 'paused': raise ValueError('no paused job')
+            if self.journal.global_active_job(except_id=job[0]): raise ValueError('another job is active')
             if job[0] in self.tasks and not self.tasks[job[0]].done(): raise ValueError('job is still stopping')
             await self.service.resolve_channel(chat)
             if job[1] == 'scan': await self.refresh_scan(job[0], chat)
@@ -108,7 +172,7 @@ class Jobs:
             self.preparing.discard(chat)
 
     async def retry(self, chat):
-        if chat in self.preparing or self.journal.active_job(chat): raise ValueError('active job exists')
+        if self.preparing or self.journal.global_active_job(): raise ValueError('active job exists')
         self.preparing.add(chat)
         generation = self.generation.get(chat, 0)
         try:
@@ -172,6 +236,9 @@ class Jobs:
                 _, chat, kind, _, _ = job
                 remaining = self.service.cooldown_remaining()
                 if remaining and not await self.wait_flood(job_id, remaining): return
+                if kind == 'discover':
+                    if not await self.discover_batch(job_id, chat): return
+                    continue
                 if kind == 'scan' and time.monotonic() >= next_refresh:
                     await self.refresh_scan(job_id, chat)
                     next_refresh = time.monotonic() + self.service.cfg.interval
@@ -188,6 +255,8 @@ class Jobs:
                     if not await self.wait_flood(job_id, err.seconds): return
                     continue
                 if len(messages) != len(batch): raise RuntimeError('Telegram returned an incomplete batch')
+                if any(msg is not None and getattr(msg, 'id', None) != mid for (mid, _), msg in zip(batch, messages)):
+                    raise RuntimeError('Telegram returned misaligned messages')
                 for (mid, raw), msg in zip(batch, messages):
                     if self.journal.job(job_id)[3] != 'running': return
                     remaining = self.service.cooldown_remaining()
@@ -207,7 +276,8 @@ class Jobs:
                                 # Batch data may be almost a minute old. Refetch just
                                 # before a mutation to reduce stale-caption overwrites.
                                 fresh = await self.service.client.get_messages(chat, ids=[mid])
-                                if len(fresh) != 1: raise RuntimeError('Telegram returned an incomplete message')
+                                if len(fresh) != 1 or (fresh[0] is not None and getattr(fresh[0], 'id', None) != mid):
+                                    raise RuntimeError('Telegram returned an incomplete or misaligned message')
                                 if not fresh[0]:
                                     result = 'error'
                                 elif kind == 'restore':
