@@ -9,6 +9,7 @@ from telethon.tl.types import MessageMediaDocument
 from telethon.errors import ChatAdminRequiredError, MessageAuthorRequiredError, MessageEditTimeExpiredError, FloodWaitError
 from ..journal import Journal
 from ..metadata import caption, index_records
+from ..formatting import generated_entities, matches_generated, is_known_placeholder
 from ..uploader import UploaderAPI
 
 log = logging.getLogger(__name__)
@@ -63,12 +64,16 @@ class Service:
         if entry:
             original, original_entities, last, pending = entry
             is_original = old == original and (message.entities or []) == pickle.loads(original_entities)
-            is_generated = old in (last, pending) and not message.entities
+            is_generated = any(matches_generated(old, message.entities, candidate, message.id) for candidate in (last, pending))
             if not (is_original or is_generated): return 'conflict'
-        if old == new and not message.entities: return 'skipped'
+            # An edit may have succeeded even if its response was lost. Resolve
+            # that write-ahead entry before replacing its pending value.
+            if pending is not None and matches_generated(old, message.entities, pending, message.id):
+                self.journal.complete(chat, message.id)
+        if matches_generated(old, message.entities, new, message.id): return 'skipped'
         self.journal.prepare(chat, message.id, old, pickle.dumps(message.entities or []), new)
         try:
-            await self.write_message(chat, message.id, new, [])
+            await self.write_message(chat, message.id, new, generated_entities(new, message.id))
             self.journal.complete(chat, message.id)
             return 'edited'
         except ChatAdminRequiredError:
@@ -108,26 +113,16 @@ class Service:
                     if mid not in metadata and entry:
                         # Preserve enriched captions on deletion, but retry a failed
                         # placeholder edit (the journal records its pending target).
-                        placeholder = caption(mid)
-                        if placeholder not in (entry[2], entry[3]):
+                        if not is_known_placeholder(mid, entry[2], entry[3]):
                             counts['skipped'] += 1; continue
                     result = await self.edit(chat, msg, metadata.get(mid))
                     counts[result] = counts.get(result, 0) + 1
             return counts
 
     async def observe(self, event):
-        chat = event.chat_id
-        if chat is None or not isinstance(event.message.media, MessageMediaDocument): return
-        # Locking makes enable/restore and event registration atomic.
-        async with self.lock(chat):
-            if self.journal.enabled(chat):
-                self.journal.observe(chat, event.message.id)
-                # New files get a placeholder immediately, independent of API availability.
-                # A later full sync will enrich it if uploader metadata appears.
-                if not self.journal.get(chat, event.message.id):
-                    result = await self.edit(chat, event.message, None)
-                    if result not in ('edited', 'skipped'):
-                        log.warning('Could not add placeholder to new file %s/%s; sync will retry', chat, event.message.id)
+        if event.chat_id is None or not isinstance(event.message.media, MessageMediaDocument): return
+        # Fetch again before editing: event contents can already be stale.
+        await self.observe_id(event.chat_id, event.message.id)
 
     async def restore(self, chat):
         async with self.lock(chat):
@@ -140,7 +135,7 @@ class Service:
                     current, original_entities = msg.message or '', pickle.loads(entities)
                     if current == original and (msg.entities or []) == original_entities:
                         self.journal.delete(chat, mid); counts['restored'] += 1; continue
-                    if current not in (last, pending) or msg.entities:
+                    if not any(matches_generated(current, msg.entities, candidate, mid) for candidate in (last, pending)):
                         counts['conflict'] += 1; continue
                     await self.write_message(chat, mid, original, original_entities)
                     self.journal.delete(chat, mid)
@@ -149,17 +144,40 @@ class Service:
                     log.exception('Restore failed %s/%s', chat, mid); counts['error'] += 1
             return counts
 
+    async def observe_id(self, chat, mid):
+        """Bot API fallback when an MTProto NewMessage update is not delivered."""
+        async with self.lock(chat):
+            if not self.journal.enabled(chat): return
+            self.journal.observe(chat, mid)
+            if self.journal.get(chat, mid): return
+            try:
+                message = await self.client.get_messages(chat, ids=mid)
+                if message is None or getattr(message, 'id', None) != mid:
+                    log.warning('Could not fetch new file %s/%s; queued for sync', chat, mid)
+                    return
+                result = await self.edit(chat, message, None)
+                if result not in ('edited', 'skipped'):
+                    log.warning('Could not caption new file %s/%s (%s); queued for sync', chat, mid, result)
+            except Exception:
+                log.exception('Could not read new file %s/%s; queued for sync', chat, mid)
+
+    async def monitor_once(self, jobs):
+        # A single heavy job globally; choose the least recently attempted channel.
+        if self.journal.global_active_job() or self.journal.db.execute("SELECT 1 FROM jobs WHERE status='suspended' LIMIT 1").fetchone() or jobs.preparing:
+            return
+        due = self.journal.monitor_due(time.time(), self.cfg.interval)
+        if not due: return
+        chat = due[0]
+        self.journal.mark_monitor_attempt(chat, time.time())
+        try:
+            await jobs.create(chat, 'scan')
+        except ChannelNotResolved:
+            self.journal.set_enabled(chat, False)
+            log.warning('Channel %s is not known to the bot session; monitoring disabled', chat)
+        except Exception:
+            log.exception('Unable to prepare automatic sync for %s', chat)
+
     async def sync_loop(self, jobs):
-        # Do not start overlapping full rescans; large jobs must be reviewable.
         while True:
-            await asyncio.sleep(self.cfg.interval)
-            for (chat,) in self.journal.db.execute('SELECT chat FROM enabled').fetchall():
-                if self.journal.global_active_job() or self.journal.db.execute("SELECT 1 FROM jobs WHERE status='suspended' LIMIT 1").fetchone() or jobs.preparing:
-                    continue
-                try:
-                    await jobs.create(chat, 'scan')
-                except ChannelNotResolved:
-                    self.journal.set_enabled(chat, False)
-                    log.warning('Channel %s is not known to the bot session; sync disabled', chat)
-                except Exception:
-                    log.exception('Unable to prepare sync for %s', chat)
+            await asyncio.sleep(min(15, self.cfg.interval))
+            await self.monitor_once(jobs)

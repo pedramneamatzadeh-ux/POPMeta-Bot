@@ -11,8 +11,8 @@ class UITests(unittest.IsolatedAsyncioTestCase):
         self.cfg = SimpleNamespace(owner=123)
         self.journal = Journal(':memory:'); self.journal.init_jobs()
         self.api = SimpleNamespace(channels=AsyncMock(return_value=[{'chat_id':'-10012','name':'آرشیو'}]))
-        self.svc = SimpleNamespace(api=self.api, journal=self.journal)
-        self.jobs = SimpleNamespace(create=AsyncMock(return_value=42), pause=lambda chat: None, preparing=set())
+        self.svc = SimpleNamespace(api=self.api, journal=self.journal, cfg=SimpleNamespace(interval=120))
+        self.jobs = SimpleNamespace(create=AsyncMock(return_value=42), pause=lambda chat: None, preparing=set(), generation={})
         self.menu, self.text_menu, self.callback = build_handlers(self.cfg, self.svc, self.jobs)
         self.message = SimpleNamespace(text='', reply_text=AsyncMock(return_value=SimpleNamespace(message_id=7)))
         self.user = SimpleNamespace(id=123)
@@ -161,3 +161,28 @@ class UITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.journal.job(old)[3],'suspended')
         self.jobs.create.assert_awaited_once_with(-10012,'restore')
         self.jobs.suspend_for_switch.assert_awaited_once_with(-10012)
+
+    async def test_enable_monitor_checks_access_and_persists(self):
+        import asyncio
+        from unittest.mock import patch
+        self.context.user_data.update(panel_message_id=7, channels={-10012:'آرشیو'})
+        self.svc.resolve_channel=AsyncMock()
+        lock=asyncio.Lock()
+        self.svc.lock=lambda chat: lock
+        query=SimpleNamespace(message=SimpleNamespace(message_id=7),answer=AsyncMock(),edit_message_text=AsyncMock(),data='monon:-10012')
+        self.update.callback_query=query
+        with patch('bot.handlers.management.check_channel',new=AsyncMock(return_value=None)):
+            await self.callback(self.update,self.context)
+        self.assertTrue(self.journal.enabled(-10012))
+        self.assertIn('پایش روشن شد',query.edit_message_text.await_args.args[0])
+        self.assertEqual(self.journal.monitor_due(1000,120),(-10012,))
+
+    async def test_enable_monitor_rejects_unresolved_restoration(self):
+        self.context.user_data.update(panel_message_id=7, channels={-10012:'آرشیو'})
+        job=self.journal.create_job(-10012,'restore',[])
+        self.journal.job_status(job,'paused')
+        query=SimpleNamespace(message=SimpleNamespace(message_id=7),answer=AsyncMock(),edit_message_text=AsyncMock(),data='monon:-10012')
+        self.update.callback_query=query
+        await self.callback(self.update,self.context)
+        self.assertFalse(self.journal.enabled(-10012))
+        self.assertIn('متوقف‌شده',query.edit_message_text.await_args.args[0])

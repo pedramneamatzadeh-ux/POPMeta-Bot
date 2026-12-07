@@ -8,6 +8,7 @@ class Journal:
             entities BLOB NOT NULL, last TEXT NOT NULL, pending TEXT, PRIMARY KEY(chat,msg))''')
         self.db.execute('CREATE TABLE IF NOT EXISTS enabled (chat INTEGER PRIMARY KEY)')
         self.db.execute('CREATE TABLE IF NOT EXISTS observed (chat INTEGER, msg INTEGER, PRIMARY KEY(chat,msg))')
+        self.db.execute('CREATE TABLE IF NOT EXISTS monitor_state (chat INTEGER PRIMARY KEY, last_attempt REAL NOT NULL DEFAULT 0)')
         self.db.commit()
     def enabled(self, chat):
         return bool(self.db.execute('SELECT 1 FROM enabled WHERE chat=?', (chat,)).fetchone())
@@ -30,6 +31,16 @@ class Journal:
         self.db.execute('INSERT OR IGNORE INTO observed VALUES (?,?)', (chat,msg)); self.db.commit()
     def observed(self, chat):
         return [x[0] for x in self.db.execute('SELECT msg FROM observed WHERE chat=? ORDER BY msg', (chat,))]
+
+    def monitor_due(self, now, interval):
+        return self.db.execute("""SELECT e.chat FROM enabled e
+            LEFT JOIN monitor_state m ON m.chat=e.chat
+            WHERE COALESCE(m.last_attempt,0) <= ?
+            ORDER BY COALESCE(m.last_attempt,0), e.chat LIMIT 1""", (now-interval,)).fetchone()
+
+    def mark_monitor_attempt(self, chat, when):
+        self.db.execute('INSERT INTO monitor_state(chat,last_attempt) VALUES(?,?) ON CONFLICT(chat) DO UPDATE SET last_attempt=excluded.last_attempt', (chat,when))
+        self.db.commit()
 
     def init_jobs(self):
         self.db.executescript('''

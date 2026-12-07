@@ -20,5 +20,5 @@ class Config:
             raise ValueError('UPLOADER_API_URL requires HTTPS except on loopback')
         if not self.api_token:
             raise ValueError('UPLOADER_API_TOKEN required')
-        self.interval = max(30, int(os.getenv('SYNC_SECONDS', '900')))
+        self.interval = max(30, int(os.getenv('SYNC_SECONDS', '120')))
         self.delay = max(0.1, float(os.getenv('EDIT_DELAY_SECONDS', '1')))

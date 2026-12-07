@@ -166,16 +166,59 @@ def build_handlers(cfg, service, jobs):
             observed = service.journal.db.execute('SELECT COUNT(*) FROM observed WHERE chat=?', (chat,)).fetchone()[0]
             job = service.journal.latest_job(chat)
             job_line = f'\n📋 عملیات: {job[1]} | {job[2]}' if job else ''
+            blocked_sync = service.journal.global_active_job() or service.journal.db.execute("SELECT 1 FROM jobs WHERE status='suspended' LIMIT 1").fetchone()
+            monitor_line = f'\n⏱ فاصله پایش: {service.cfg.interval} ثانیه' if enabled else ''
+            if enabled and blocked_sync:
+                monitor_line += '\n⏳ بررسی دوره‌ای ممکن است منتظر پایان یا ادامه عملیات سنگین باشد.'
             await q.edit_message_text(f'🗄 {name}\n🆔 {chat}\n'
                 f'🔄 همگام‌سازی: {"🟢 روشن" if enabled else "⚪️ خاموش"}\n'
-                f'📝 کپشن‌های ثبت‌شده برای بازگردانی: {tracked}\n📥 فایل‌های جدید دیده‌شده: {observed}{job_line}', reply_markup=InlineKeyboardMarkup([
+                f'📝 کپشن‌های ثبت‌شده برای بازگردانی: {tracked}\n📥 فایل‌های جدید دیده‌شده: {observed}{job_line}{monitor_line}', reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton('🔎 بررسی دسترسی کانال', callback_data=f'check:{chat}')],
+                [InlineKeyboardButton('🔴 خاموش کردن پایش خودکار' if enabled else '🟢 روشن کردن پایش خودکار', style='primary' if enabled else 'success', callback_data=f'monoff:{chat}' if enabled else f'monask:{chat}')],
                 [InlineKeyboardButton('▶️ شروع / همگام‌سازی', callback_data=f'askscan:{chat}'), InlineKeyboardButton('🔄 بررسی مجدد آیدی‌ها', callback_data=f'askrescan:{chat}')],
                 [InlineKeyboardButton('📋 فایل‌های بدون مشخصات', callback_data=f'unknown:{chat}')],
                 [InlineKeyboardButton('🔍 شناسایی فایل‌های قدیمی', callback_data=f'askdiscover:{chat}')],
                 [InlineKeyboardButton('📊 پیشرفت و خطاها', callback_data=f'progress:{chat}')],
                 [InlineKeyboardButton('⏸ توقف', style='primary', callback_data=f'stop:{chat}'), InlineKeyboardButton('↩️ بازگردانی', style='primary', callback_data=f'askrestore:{chat}')],
                 [InlineKeyboardButton('⬅️ دیتابیس‌ها', callback_data='list:0'), InlineKeyboardButton('🏠 پنل اصلی', callback_data='home:0')]])); return
+        if action == 'monask':
+            interval = getattr(service.cfg, 'interval', 120)
+            await q.edit_message_text(f'⚠️ پایش خودکار روشن شود؟ فایل‌های جدید در کانال واقعاً کپشن می‌گیرند و دیتابیس آپلودر هر {interval} ثانیه برای اسکن بررسی می‌شود. عملیات سنگین دیگر ممکن است همگام‌سازی را به تأخیر بیندازد.', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('✅ روشن کن', callback_data=f'monon:{chat}'), InlineKeyboardButton('❌ انصراف', callback_data=f'db:{chat}')]])); return
+        if action == 'monoff':
+            jobs.pause(chat)
+            await q.edit_message_text('⏸ پایش خودکار این کانال خاموش شد؛ عملیات جاری همان کانال هم بعد از درخواست فعلی متوقف می‌شود.', reply_markup=back_db); return
+        if action == 'monon':
+            blocked = service.journal.db.execute("SELECT 1 FROM jobs WHERE chat=? AND (status IN ('paused','suspended') OR (status IN ('running','queued') AND kind IN ('restore','discover'))) LIMIT 1", (chat,)).fetchone()
+            if blocked or chat in jobs.preparing:
+                await q.edit_message_text('⚠️ عملیات متوقف‌شده یا بازگردانی/شناسایی در این کانال وجود دارد؛ ابتدا آن را ادامه دهید یا لغو کنید.', reply_markup=back_db); return
+            problem = await check_channel(context.bot, chat)
+            if problem:
+                await q.edit_message_text(problem, reply_markup=back_db); return
+            generation = jobs.generation.get(chat, 0)
+            try:
+                await service.resolve_channel(chat)
+                await service.api.channels()
+                # Repeat the guard after the network calls; another handler may
+                # have started a restoration while access was being checked.
+                async with service.lock(chat):
+                    blocked = service.journal.db.execute("SELECT 1 FROM jobs WHERE chat=? AND (status IN ('paused','suspended') OR (status IN ('running','queued') AND kind IN ('restore','discover'))) LIMIT 1", (chat,)).fetchone()
+                    invalidated = blocked or chat in jobs.preparing or jobs.generation.get(chat, 0) != generation
+                    if not invalidated:
+                        service.journal.set_enabled(chat, True)
+                        service.journal.mark_monitor_attempt(chat, 0)
+                if invalidated:
+                    await q.edit_message_text('⚠️ وضعیت عملیات تغییر کرد؛ ابتدا پیشرفت را بررسی کنید.', reply_markup=back_db); return
+                await q.edit_message_text('✅ پایش روشن شد. فایل‌های جدید پس از دریافت پردازش می‌شوند؛ اسکن آپلودر در اولین فرصت انجام می‌شود. اگر عملیات سنگین فعال یا محفوظ باشد اسکن منتظر می‌ماند.', reply_markup=back_db)
+            except ChannelNotResolved:
+                await q.edit_message_text('⚠️ نشست ربات کانال را نمی‌شناسد؛ یک پیام آزمایشی در کانال بفرستید و دسترسی را بررسی کنید.', reply_markup=back_db)
+            except httpx.HTTPStatusError as err:
+                await q.edit_message_text(f'❌ API آپلودر خطای HTTP {err.response.status_code} داد؛ پایش روشن نشد.', reply_markup=back_db)
+            except httpx.RequestError:
+                await q.edit_message_text('❌ ارتباط با API آپلودر برقرار نشد؛ پایش روشن نشد.', reply_markup=back_db)
+            except Exception:
+                log.exception('Could not enable monitoring')
+                await q.edit_message_text('❌ بررسی پایش ناموفق بود؛ گزارش سرور را بررسی کنید.', reply_markup=back_db)
+            return
         if action == 'askdiscover':
             context.user_data['discovery_input'] = chat
             await q.edit_message_text('🔍 شناسایی فایل‌های قدیمی\n\nآیدی عددی آخرین پیام کانال یا لینک خصوصی همان پیام را بفرستید. ربات از ۱ تا آن آیدی بررسی می‌کند. آیدی آخر باید دستی مشخص شود؛ ربات به تاریخچهٔ کامل کانال دسترسی ندارد. این عملیات صرفاً فایل‌ها را ثبت می‌کند و ممکن است طولانی باشد.\n\nبرای انصراف از منوی اصلی استفاده کنید.', reply_markup=back_db); return

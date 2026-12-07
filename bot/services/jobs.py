@@ -7,6 +7,7 @@ import time
 from telethon.errors import FloodWaitError
 from telethon.tl.types import MessageMediaDocument
 from ..metadata import caption, index_records
+from ..formatting import matches_generated, is_known_placeholder
 
 log = logging.getLogger(__name__)
 
@@ -217,7 +218,7 @@ class Jobs:
         current, original_entities = msg.message or '', pickle.loads(entities)
         if current == original and (msg.entities or []) == original_entities:
             self.journal.delete(chat, mid); return 'restored'
-        if current not in (last, pending) or msg.entities: return 'conflict'
+        if not any(matches_generated(current, msg.entities, candidate, mid) for candidate in (last, pending)): return 'conflict'
         try:
             await self.service.write_message(chat, mid, original, original_entities)
             self.journal.delete(chat, mid)
@@ -247,7 +248,7 @@ class Jobs:
                 if not batch:
                     self.journal.job_status(job_id, 'completed')
                     if kind == 'scan' and self.journal.job_summary(job_id)['failed']:
-                        self.journal.set_enabled(chat, False)
+                        log.warning('Automatic sync for %s completed with failed items; see job %s', chat, job_id)
                     return
                 try:
                     messages = await self.service.client.get_messages(chat, ids=[mid for mid,_ in batch])
@@ -268,9 +269,9 @@ class Jobs:
                             entry = self.journal.get(chat, mid)
                             if not msg:
                                 result = 'error'
-                            elif kind == 'scan' and meta is None and entry and caption(mid) not in (entry[2], entry[3]):
+                            elif kind == 'scan' and meta is None and entry and not is_known_placeholder(mid, entry[2], entry[3]):
                                 result = 'skipped'
-                            elif kind == 'scan' and (getattr(msg, 'message', None) or '') == caption(mid, meta) and not getattr(msg, 'entities', None):
+                            elif kind == 'scan' and not (entry and entry[3] is not None) and matches_generated(getattr(msg, 'message', None) or '', getattr(msg, 'entities', None), caption(mid, meta), mid):
                                 result = 'skipped'
                             else:
                                 # Batch data may be almost a minute old. Refetch just

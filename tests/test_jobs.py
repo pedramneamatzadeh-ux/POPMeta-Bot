@@ -225,3 +225,16 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(j.job(job)[3], 'paused')
         self.assertEqual(j.discovery_progress(job), (1,3,0))
         self.assertEqual(j.observed(-1), [])
+    async def test_rollback_accepts_generated_code_entity(self):
+        import pickle
+        from bot.formatting import generated_entities
+        from bot.metadata import caption
+        j=Journal(':memory:'); service,jobs=self.make(j,0)
+        generated=caption(1,{'name':'A','source':'WEB-DL'})
+        j.prepare(-1,1,'original',pickle.dumps([]),generated); j.complete(-1,1)
+        async def fetch(chat,ids):
+            return [SimpleNamespace(id=i,message=generated,entities=generated_entities(generated,i)) for i in ids]
+        service.client.get_messages.side_effect=fetch; service.write_message=AsyncMock()
+        job=await jobs.create(-1,'restore'); await self.wait(jobs,job)
+        self.assertIsNone(j.get(-1,1))
+        self.assertEqual(j.job_summary(job)['counts'],{'restored':1})

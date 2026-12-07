@@ -42,7 +42,7 @@ async def run():
     jobs = Jobs(service)
     from bot.application import build_application
     app = build_application(cfg, service, jobs)
-    await app.initialize(); await app.start(); await app.updater.start_polling()
+    await app.initialize(); await app.start(); await app.updater.start_polling(allowed_updates=['message', 'callback_query', 'channel_post'])
     task = asyncio.create_task(service.sync_loop(jobs))
     try:
         await asyncio.Event().wait()
