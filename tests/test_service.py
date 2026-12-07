@@ -5,11 +5,13 @@ from unittest.mock import AsyncMock
 from telethon.tl.types import MessageMediaDocument, MessageEntityBold
 from bot.journal import Journal
 from main import Service, ChannelNotResolved, SafeFormatter
+from bot.formatting import generated_entities
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.msg = SimpleNamespace(id=12, media=MessageMediaDocument(), message='original', entities=[MessageEntityBold(0, 4)])
         self.client = SimpleNamespace(get_messages=AsyncMock(), get_input_entity=AsyncMock(), edit_message=AsyncMock())
+        self.client.get_messages.return_value = self.msg
         self.api = SimpleNamespace(uploads=AsyncMock())
         self.journal = Journal(':memory:')
         self.svc = Service(SimpleNamespace(delay=0), self.client, self.api, self.journal)
@@ -17,7 +19,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.svc.edit(1, self.msg, {}), 'edited')
         self.assertEqual(self.journal.get(1,12)[0], 'original')
         generated = self.journal.get(1,12)[2]
-        self.client.get_messages.return_value = SimpleNamespace(message=generated, entities=[])
+        self.client.get_messages.return_value = SimpleNamespace(message=generated, entities=generated_entities(generated,12))
         result = await self.svc.restore(1)
         self.assertEqual(result['restored'], 1)
         self.assertEqual(self.client.edit_message.await_args.kwargs['formatting_entities'], [MessageEntityBold(0,4)])
@@ -80,3 +82,60 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         result = await self.svc.scan(1)
         self.assertEqual(result['edited'], 1)
         self.assertEqual(self.client.edit_message.await_count, 2)
+
+    async def test_previous_plain_caption_can_upgrade_and_restore(self):
+        import pickle
+        old=('⛩ Anime Name: -\n🏵 Season: -\n✨ Season Episode Count: -\n'
+             '🕯 File Episode: -\n🎥 Quality: -\n🏷 Type: -\n🆔 Message ID: 12')
+        original='before any bot edits'
+        self.journal.prepare(1,12,original,pickle.dumps([]),old); self.journal.complete(1,12)
+        oldmsg=SimpleNamespace(id=12,media=MessageMediaDocument(),message=old,entities=[])
+        self.assertEqual(await self.svc.edit(1,oldmsg,{}),'edited')
+        new=self.journal.get(1,12)[2]
+        code=generated_entities(new,12)
+        self.assertEqual(self.client.edit_message.await_args.kwargs['formatting_entities'],code)
+        self.client.get_messages.return_value=SimpleNamespace(message=new,entities=code)
+        self.assertEqual((await self.svc.restore(1))['restored'],1)
+        self.assertEqual(self.client.edit_message.await_args.args[2],original)
+
+    async def test_external_formatting_change_is_not_overwritten(self):
+        await self.svc.edit(1,self.msg,{})
+        new=self.journal.get(1,12)[2]
+        self.client.get_messages.return_value=SimpleNamespace(message=new,entities=[])
+        self.assertEqual((await self.svc.restore(1))['conflict'],1)
+
+    async def test_uncertain_pending_edit_is_reconciled_before_next_change(self):
+        import pickle
+        from bot.metadata import caption
+        first=caption(12,{'name':'A'})
+        self.journal.prepare(1,12,'before',pickle.dumps([]),first)
+        current=SimpleNamespace(id=12,media=MessageMediaDocument(),message=first,entities=generated_entities(first,12))
+        self.client.edit_message.side_effect=RuntimeError('unavailable')
+        self.assertEqual(await self.svc.edit(1,current,{'name':'B'}),'error')
+        original, entities, last, pending=self.journal.get(1,12)
+        self.assertEqual(last,first)
+        self.assertIn('Anime Name: B',pending)
+        self.assertEqual(original,'before')
+
+    async def test_bot_api_new_file_is_queued_and_captions_once(self):
+        self.journal.set_enabled(1,True)
+        await self.svc.observe_id(1,12)
+        await self.svc.observe_id(1,12)
+        self.assertEqual(self.journal.observed(1),[12])
+        self.assertEqual(self.client.edit_message.await_count,1)
+
+    async def test_bot_api_new_file_is_queued_even_if_fetch_fails(self):
+        self.journal.set_enabled(1,True)
+        self.client.get_messages.side_effect=ValueError('entity not found')
+        await self.svc.observe_id(1,12)
+        self.assertEqual(self.journal.observed(1),[12])
+        self.client.edit_message.assert_not_awaited()
+
+    async def test_monitor_round_robin_does_not_starve_other_channels(self):
+        self.journal.init_jobs()
+        self.svc.cfg.interval=120
+        self.journal.set_enabled(1,True); self.journal.set_enabled(2,True)
+        jobs=SimpleNamespace(preparing=set(),create=AsyncMock())
+        await self.svc.monitor_once(jobs)
+        await self.svc.monitor_once(jobs)
+        self.assertEqual([call.args[0] for call in jobs.create.await_args_list],[1,2])

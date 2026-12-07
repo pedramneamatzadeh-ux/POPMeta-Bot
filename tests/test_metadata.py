@@ -21,8 +21,8 @@ class Tests(unittest.TestCase):
     def test_caption_format_and_movies(self):
         from bot.metadata import caption
         self.assertEqual(caption(11, {'name': 'Look Back', 'season': '2', 'episode': '1', 'quality': '480p', 'type': 'سینمایی'}),
-            '⛩ Anime Name: Look Back\n🏵 Season: -\n✨ Season Episode Count: -\n🕯 File Episode: 1\n🎥 Quality: 480p\n🏷 Type: Movie\n🆔 Message ID: 11')
-        self.assertEqual(caption(12), '⛩ Anime Name: -\n🏵 Season: -\n✨ Season Episode Count: -\n🕯 File Episode: -\n🎥 Quality: -\n🏷 Type: -\n🆔 Message ID: 12')
+            '⛩ Anime Name: Look Back\n🏵 Season: -\n✨ Season Episode Count: -\n🕯 File Episode: 1\n🎥 Quality: 480p\n💿 Source: -\n🏷 Type: Movie\n🆔 Message ID: 11')
+        self.assertEqual(caption(12), '⛩ Anime Name: -\n🏵 Season: -\n✨ Season Episode Count: -\n🕯 File Episode: -\n🎥 Quality: -\n💿 Source: -\n🏷 Type: -\n🆔 Message ID: 12')
     def test_journal_write_ahead(self):
         j = Journal(':memory:'); j.prepare(1,2,'before',b'e','first'); j.complete(1,2)
         j.prepare(1,2,'first',b'x','second')
@@ -72,3 +72,23 @@ class SeasonCountTests(Tests):
         mapping, _ = index_records(rows,-1001)
         self.assertEqual(mapping[10]['season_total'], '')
         self.assertEqual(mapping[12]['season_total'], '')
+
+class SourceAndPartTests(unittest.TestCase):
+    def row(self, **kwargs):
+        data = dict(channel_chat_id='-1001', status='active', anime_name='Kusuriya no Hitorigoto', season_num='2', part_num='1', anime_type='سریالی', quality='1080p', channel_messages_parse_ok=True, channel_message_ids=[1740], episodes_parse_ok=True, episodes=[20], is_bluray=True)
+        data.update(kwargs); return data
+    def test_part_and_sources(self):
+        m, _ = index_records([self.row()],-1001)
+        text=caption(1740,m[1740])
+        self.assertIn('🏵 Season: 2 Part 1',text)
+        self.assertIn('💿 Source: Blu-ray',text)
+        self.assertIn('🏷 Type: Series',text)
+        m, _ = index_records([self.row(part_num=None,is_bluray=False)],-1001)
+        self.assertIn('🏵 Season: 2\n',caption(1740,m[1740]))
+        self.assertIn('💿 Source: WEB-DL',caption(1740,m[1740]))
+        m, _ = index_records([self.row(is_bluray=None)],-1001)
+        self.assertIn('💿 Source: -',caption(1740,m[1740]))
+    def test_conflicting_source_or_part_is_not_silently_chosen(self):
+        m, conflicts = index_records([self.row(), self.row(is_bluray=False)], -1001)
+        self.assertEqual(conflicts,{1740})
+        self.assertNotIn(1740,m)

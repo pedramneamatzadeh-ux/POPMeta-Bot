@@ -16,6 +16,14 @@ def _valid_episodes(row):
             and bool(episodes) and all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in episodes))
 
 
+def source_for_record(row):
+    # The API documents a boolean; missing/invalid data must not be guessed.
+    value = row.get('is_bluray')
+    if value is True or (type(value) is int and value == 1): return 'Blu-ray'
+    if value is False or (type(value) is int and value == 0): return 'WEB-DL'
+    return ''
+
+
 def index_records(records, chat):
     result, conflicts = {}, set()
     # Sum unique episode numbers, not the largest endpoint and not repeated ranges.
@@ -44,7 +52,8 @@ def index_records(records, chat):
         for i, mid in enumerate(ids):
             m = {'name': r.get('anime_name') or '', 'season': r.get('season_num') or '',
                  'quality': r.get('quality') or '', 'type': r.get('anime_type') or '',
-                 'episode': str(episodes[i]) if valid_episodes else '', 'season_total': total}
+                 'episode': str(episodes[i]) if valid_episodes else '', 'season_total': total,
+                 'part': r.get('part_num') or '', 'source': source_for_record(r)}
             if mid in result and result[mid] != m:
                 conflicts.add(mid)
             result[mid] = m
@@ -61,6 +70,7 @@ def caption(mid, meta=None):
         value = m.get(key)
         return str(value).strip() if value is not None and str(value).strip() else '-'
     season = '-' if is_movie else field('season')
+    if not is_movie and field('part') != '-': season += ' Part ' + field('part')
     return '\n'.join((f"⛩ Anime Name: {field('name')}", f"🏵 Season: {season}",
         f"✨ Season Episode Count: {'-' if is_movie else field('season_total')}", f"🕯 File Episode: {field('episode')}",
-        f"🎥 Quality: {field('quality')}", f"🏷 Type: {anime_type or '-'}", f'🆔 Message ID: {mid}'))
+        f"🎥 Quality: {field('quality')}", f"💿 Source: {field('source')}", f"🏷 Type: {anime_type or '-'}", f'🆔 Message ID: {mid}'))
